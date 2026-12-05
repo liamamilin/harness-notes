@@ -1,0 +1,1446 @@
+import AppKit
+import SwiftUI
+
+/// 编辑器指令控制器：让 SwiftUI 悬浮菜单（/ 斜杠命令、[[ 引用补全、# 标签补全、选中格式条、大纲跳转）直接操作底层 NSTextView
+@MainActor
+final class MarkdownEditorController: ObservableObject {
+    weak var textView: HarnessTextView?
+
+    func toggleWrap(_ marker: String) {
+        textView?.toggleInlineWrap(marker)
+    }
+
+    func toggleHeading(level: Int) {
+        textView?.toggleLineHeading(level: level)
+    }
+
+    func toggleTaskCheckbox() {
+        textView?.toggleCurrentLineTaskCheckbox()
+    }
+
+    func insertSnippet(_ snippet: String, replaceRange: NSRange, cursorBackOffset: Int = 0) {
+        textView?.applySnippetInsertion(snippet: snippet, replaceRange: replaceRange, cursorBackOffset: cursorBackOffset)
+    }
+
+    func scrollToCharacterOffset(_ offset: Int) {
+        textView?.jumpToCharacterOffset(offset)
+    }
+
+    func focus() {
+        guard let textView else { return }
+        textView.window?.makeFirstResponder(textView)
+    }
+}
+
+/// 统一原生 Markdown 写作编辑器（Phase A + Phase B）
+/// - 智能列表/待办/引用续行、`Tab`/`⇧Tab` 列表缩进、格式化快捷键与选中包裹
+/// - 原生文内查找替换（⌘F / ⌥⌘F）、可点击待办与 ⌘+点击打开链接 / `[[双向引用]]`
+/// - 非当前行自动隐藏 Markdown 语法符号（Typora 级 Live Preview）
+/// - 段落专注模式、打字机居中滚动、字体风格/字号/版心偏好、浮动大纲目录（TOC）
+/// - `/` 斜杠命令面板 + `[[` 笔记引用与 `#` 标签自动补全 + 选中悬浮格式 & AI 工具条 + 内联图片预览画廊
+struct MarkdownEditorView: View {
+    @Binding var text: String
+    var placeholder: String = ""
+    var isEditable: Bool = true
+    var autoFocus: Bool = false
+    var preferences: EditorPreferences = EditorPreferences()
+    var topVerticalInset: CGFloat = 36
+    var wikiLinkSuggestions: [(title: String, subtitle: String, isAnchor: Bool)] = []
+    var tagSuggestions: [String] = []
+    var resolveAssetURL: ((String) -> URL?)? = nil
+    var onCommandEnter: (() -> Void)? = nil
+    var onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)? = nil
+    var onSelectionAIAction: ((String, SelectionAIAction) -> Void)? = nil
+    var onSelectionStatsChange: ((Int) -> Void)? = nil
+    var onOpenWikiLink: ((String) -> Void)? = nil
+    var onCloseOutline: (() -> Void)? = nil
+
+    @StateObject private var controller = MarkdownEditorController()
+    @State private var slashState: SlashTriggerState?
+    @State private var slashSelectedIndex: Int = 0
+    @State private var completionState: InlineCompletionState?
+    @State private var completionSelectedIndex: Int = 0
+    @State private var bubbleState: SelectionBubbleState?
+    @State private var caretOffset: Int = 0
+    @State private var lightboxItem: (url: URL, title: String)?
+
+    private var extractedImages: [ExtractedMarkdownImage] {
+        guard resolveAssetURL != nil else { return [] }
+        return MarkdownImageExtractor.extract(from: text)
+    }
+
+    private var outlineHeadings: [MarkdownHeadingItem] {
+        guard preferences.showOutline else { return [] }
+        return MarkdownOutlineExtractor.extract(from: text)
+    }
+
+    private var activeOutlineHeadingID: Int? {
+        outlineHeadings.last(where: { $0.characterOffset <= caretOffset })?.id ?? outlineHeadings.first?.id
+    }
+
+    private var filteredSlashItems: [SlashCommandItem] {
+        SlashCommandItem.filtered(by: slashState?.query ?? "")
+    }
+
+    private var filteredCompletionItems: [InlineCompletionItem] {
+        guard let comp = completionState else { return [] }
+        let q = comp.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch comp.kind {
+        case .wikiLink:
+            let filtered = wikiLinkSuggestions.filter {
+                q.isEmpty || $0.title.lowercased().contains(q)
+            }
+            return filtered.prefix(10).map { item in
+                InlineCompletionItem(
+                    id: "wiki:\(item.title)",
+                    title: item.title,
+                    subtitle: item.subtitle,
+                    icon: item.isAnchor ? "doc.text" : "sparkles.rectangle.stack",
+                    insertionText: "[[\(item.title)]]"
+                )
+            }
+        case .tag:
+            let filtered = tagSuggestions.filter {
+                q.isEmpty || $0.lowercased().contains(q)
+            }
+            return filtered.prefix(10).map { tag in
+                InlineCompletionItem(
+                    id: "tag:\(tag)",
+                    title: "#\(tag)",
+                    subtitle: "已有标签",
+                    icon: "number",
+                    insertionText: "#\(tag) "
+                )
+            }
+        }
+    }
+
+    private var hasActiveFloatingPicker: Bool {
+        slashState != nil || (completionState != nil && !filteredCompletionItems.isEmpty)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if let resolver = resolveAssetURL, !extractedImages.isEmpty {
+                    InlineImageGalleryBar(
+                        images: extractedImages,
+                        resolveAssetURL: resolver,
+                        onPreview: { url, title in
+                            lightboxItem = (url, title)
+                        }
+                    )
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .topLeading) {
+                        MarkdownTextViewRepresentable(
+                            text: $text,
+                            placeholder: placeholder,
+                            isEditable: isEditable,
+                            autoFocus: autoFocus,
+                            preferences: preferences,
+                            topVerticalInset: topVerticalInset,
+                            controller: controller,
+                            isFloatingPickerActive: hasActiveFloatingPicker,
+                            onCommandEnter: onCommandEnter,
+                            onImageDataReceived: onImageDataReceived,
+                            onOpenWikiLink: onOpenWikiLink,
+                            onSlashStateChange: { newState in
+                                if newState?.query != slashState?.query {
+                                    slashSelectedIndex = 0
+                                }
+                                slashState = newState
+                                if newState != nil {
+                                    completionState = nil
+                                }
+                            },
+                            onCompletionStateChange: { newComp in
+                                if newComp?.query != completionState?.query || newComp?.kind != completionState?.kind {
+                                    completionSelectedIndex = 0
+                                }
+                                completionState = newComp
+                            },
+                            onPickerNavigate: { delta in
+                                navigateActivePicker(by: delta)
+                            },
+                            onPickerCommit: {
+                                commitActivePicker()
+                            },
+                            onPickerDismiss: {
+                                slashState = nil
+                                completionState = nil
+                            },
+                            onSelectionBubbleChange: { newBubble in
+                                bubbleState = newBubble
+                                onSelectionStatsChange?(newBubble?.selectedText.count ?? 0)
+                            },
+                            onCaretOffsetChange: { offset in
+                                caretOffset = offset
+                            }
+                        )
+
+                        // 选中悬浮格式与 AI 工具条
+                        if isEditable, !hasActiveFloatingPicker, let bubble = bubbleState {
+                            let bubbleWidth: CGFloat = onSelectionAIAction != nil ? 336 : 150
+                            let x = min(max(14, bubble.anchorRect.midX - bubbleWidth / 2), max(14, geo.size.width - bubbleWidth - 14))
+                            let aboveY = bubble.anchorRect.minY - 42
+                            let y = aboveY >= 10 ? aboveY : min(geo.size.height - 44, bubble.anchorRect.maxY + 8)
+
+                            SelectionBubbleMenuView(
+                                onBold: { controller.toggleWrap("**") },
+                                onItalic: { controller.toggleWrap("*") },
+                                onCode: { controller.toggleWrap("`") },
+                                onHighlight: { controller.toggleWrap("==") },
+                                onStrike: { controller.toggleWrap("~~") },
+                                onAIAction: onSelectionAIAction.map { handler in
+                                    { action in
+                                        let selected = bubble.selectedText
+                                        bubbleState = nil
+                                        handler(selected, action)
+                                    }
+                                }
+                            )
+                            .offset(x: x, y: y)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            .zIndex(20)
+                        }
+
+                        // `/` 斜杠命令浮窗
+                        if isEditable, let slash = slashState {
+                            let menuW: CGFloat = 258
+                            let menuH: CGFloat = 270
+                            let x = min(max(16, slash.anchorRect.minX), max(16, geo.size.width - menuW - 16))
+                            let belowY = slash.anchorRect.maxY + 6
+                            let y = (belowY + menuH < geo.size.height) ? belowY : max(12, slash.anchorRect.minY - menuH - 6)
+
+                            SlashCommandPopoverView(
+                                items: filteredSlashItems,
+                                selectedIndex: min(slashSelectedIndex, max(0, filteredSlashItems.count - 1)),
+                                onSelect: { item in
+                                    controller.insertSnippet(
+                                        item.resolvedSnippet,
+                                        replaceRange: slash.replaceRange,
+                                        cursorBackOffset: item.cursorBackOffset
+                                    )
+                                    slashState = nil
+                                }
+                            )
+                            .offset(x: x, y: y)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .topLeading)))
+                            .zIndex(30)
+                        }
+
+                        // `[[` 双向引用 & `#` 标签自动补全浮窗
+                        if isEditable, slashState == nil, let comp = completionState, !filteredCompletionItems.isEmpty {
+                            let menuW: CGFloat = 248
+                            let menuH: CGFloat = 230
+                            let x = min(max(16, comp.anchorRect.minX), max(16, geo.size.width - menuW - 16))
+                            let belowY = comp.anchorRect.maxY + 6
+                            let y = (belowY + menuH < geo.size.height) ? belowY : max(12, comp.anchorRect.minY - menuH - 6)
+
+                            InlineCompletionPopoverView(
+                                kind: comp.kind,
+                                items: filteredCompletionItems,
+                                selectedIndex: min(completionSelectedIndex, max(0, filteredCompletionItems.count - 1)),
+                                onSelect: { item in
+                                    controller.insertSnippet(item.insertionText, replaceRange: comp.replaceRange)
+                                    completionState = nil
+                                }
+                            )
+                            .offset(x: x, y: y)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .topLeading)))
+                            .zIndex(28)
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.12), value: slashState != nil)
+                    .animation(.easeOut(duration: 0.12), value: completionState != nil)
+                    .animation(.easeOut(duration: 0.12), value: bubbleState != nil)
+                }
+            }
+
+            if preferences.showOutline {
+                FloatingOutlineView(
+                    headings: outlineHeadings,
+                    activeHeadingID: activeOutlineHeadingID,
+                    onSelect: { heading in
+                        controller.scrollToCharacterOffset(heading.characterOffset)
+                    },
+                    onClose: {
+                        onCloseOutline?()
+                    }
+                )
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: preferences.showOutline)
+        .sheet(isPresented: Binding(
+            get: { lightboxItem != nil },
+            set: { if !$0 { lightboxItem = nil } }
+        )) {
+            if let item = lightboxItem {
+                ImageLightboxSheet(url: item.url, title: item.title) {
+                    lightboxItem = nil
+                }
+            }
+        }
+    }
+
+    private func navigateActivePicker(by delta: Int) {
+        if slashState != nil {
+            let count = filteredSlashItems.count
+            guard count > 0 else { return }
+            slashSelectedIndex = (slashSelectedIndex + delta + count) % count
+        } else if completionState != nil {
+            let count = filteredCompletionItems.count
+            guard count > 0 else { return }
+            completionSelectedIndex = (completionSelectedIndex + delta + count) % count
+        }
+    }
+
+    private func commitActivePicker() {
+        if let slash = slashState {
+            let items = filteredSlashItems
+            guard !items.isEmpty else {
+                slashState = nil
+                return
+            }
+            let idx = min(max(0, slashSelectedIndex), items.count - 1)
+            controller.insertSnippet(
+                items[idx].resolvedSnippet,
+                replaceRange: slash.replaceRange,
+                cursorBackOffset: items[idx].cursorBackOffset
+            )
+            slashState = nil
+        } else if let comp = completionState {
+            let items = filteredCompletionItems
+            guard !items.isEmpty else {
+                completionState = nil
+                return
+            }
+            let idx = min(max(0, completionSelectedIndex), items.count - 1)
+            controller.insertSnippet(items[idx].insertionText, replaceRange: comp.replaceRange)
+            completionState = nil
+        }
+    }
+}
+
+// MARK: - AppKit NSTextView Representable
+
+private struct MarkdownTextViewRepresentable: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let isEditable: Bool
+    let autoFocus: Bool
+    let preferences: EditorPreferences
+    let topVerticalInset: CGFloat
+    let controller: MarkdownEditorController
+    let isFloatingPickerActive: Bool
+    let onCommandEnter: (() -> Void)?
+    let onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)?
+    let onOpenWikiLink: ((String) -> Void)?
+    let onSlashStateChange: (SlashTriggerState?) -> Void
+    let onCompletionStateChange: (InlineCompletionState?) -> Void
+    let onPickerNavigate: (Int) -> Void
+    let onPickerCommit: () -> Void
+    let onPickerDismiss: () -> Void
+    let onSelectionBubbleChange: (SelectionBubbleState?) -> Void
+    let onCaretOffsetChange: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+
+        let textView = HarnessTextView()
+        textView.delegate = context.coordinator
+        textView.placeholderText = placeholder
+        textView.topVerticalInset = topVerticalInset
+        textView.preferences = preferences
+        textView.isEditable = isEditable
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.drawsBackground = false
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+
+        let font = LiveMarkdownStyler.makeBaseFont(
+            family: preferences.fontFamily,
+            size: CGFloat(preferences.fontSize),
+            weight: .regular
+        )
+        textView.font = font
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .labelColor
+        textView.markedTextAttributes = [
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .foregroundColor: NSColor.labelColor,
+            .underlineColor: NSColor.labelColor.withAlphaComponent(0.75)
+        ]
+
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 7.5
+        style.paragraphSpacing = 8
+        textView.defaultParagraphStyle = style
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: style
+        ]
+
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.registerForDraggedTypes([.fileURL, .png, .tiff])
+        if #available(macOS 15.1, *) {
+            textView.writingToolsBehavior = .complete
+        }
+
+        wireCallbacks(on: textView, coordinator: context.coordinator)
+        controller.textView = textView
+
+        textView.string = text
+        LiveMarkdownStyler.apply(to: textView, preferences: preferences)
+        scrollView.documentView = textView
+
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            context.coordinator,
+            selector: #selector(Coordinator.clipViewDidScroll(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+
+        if autoFocus {
+            DispatchQueue.main.async {
+                textView.window?.makeFirstResponder(textView)
+            }
+        }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? HarnessTextView else { return }
+
+        // 关键保护：中文/日文 IME 正在组词（存在带下划线的拼音 markedText）时，
+        // 绝不能覆写 textView.string 或重刷属性，否则会直接打断输入法并抹掉下划线拼音
+        if textView.hasMarkedText() {
+            textView.updateEditorialInsets(forWidth: scrollView.bounds.width, viewportHeight: scrollView.bounds.height)
+            return
+        }
+
+        let prefsChanged = textView.preferences != preferences
+        textView.isEditable = isEditable
+        textView.placeholderText = placeholder
+        textView.topVerticalInset = topVerticalInset
+        textView.preferences = preferences
+        controller.textView = textView
+        wireCallbacks(on: textView, coordinator: context.coordinator)
+
+        if textView.string != text {
+            textView.string = text
+            LiveMarkdownStyler.apply(to: textView, preferences: preferences)
+            textView.needsDisplay = true
+        } else if prefsChanged {
+            let font = LiveMarkdownStyler.makeBaseFont(
+                family: preferences.fontFamily,
+                size: CGFloat(preferences.fontSize),
+                weight: .regular
+            )
+            textView.font = font
+            var typing = textView.typingAttributes
+            typing[.font] = font
+            textView.typingAttributes = typing
+            LiveMarkdownStyler.apply(to: textView, preferences: preferences)
+            textView.needsDisplay = true
+        }
+        textView.updateEditorialInsets(forWidth: scrollView.bounds.width, viewportHeight: scrollView.bounds.height)
+    }
+
+    private func wireCallbacks(on textView: HarnessTextView, coordinator: Coordinator) {
+        textView.onCommandEnter = onCommandEnter
+        textView.onImageDataReceived = onImageDataReceived
+        textView.onOpenWikiLink = onOpenWikiLink
+        textView.isFloatingPickerActive = isFloatingPickerActive
+        textView.onPickerNavigate = onPickerNavigate
+        textView.onPickerCommit = onPickerCommit
+        textView.onPickerDismiss = onPickerDismiss
+        textView.onCompositionFinished = { [weak coordinator, weak textView] in
+            guard let coordinator, let textView else { return }
+            coordinator.syncAfterCompositionEnded(in: textView)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: MarkdownTextViewRepresentable
+        private var lastActiveLineRange: NSRange = NSRange(location: NSNotFound, length: 0)
+        private var lastActiveParagraphRange: NSRange = NSRange(location: NSNotFound, length: 0)
+
+        init(_ parent: MarkdownTextViewRepresentable) {
+            self.parent = parent
+        }
+
+        nonisolated deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        @objc func clipViewDidScroll(_ notification: Notification) {
+            parent.onSelectionBubbleChange(nil)
+            parent.onSlashStateChange(nil)
+            parent.onCompletionStateChange(nil)
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? HarnessTextView else { return }
+            // 中文输入法正在组词时：不回写 SwiftUI、不重刷排版、不触发任何 SwiftUI 状态更新
+            guard !textView.hasMarkedText() else { return }
+            syncCommittedText(in: textView)
+        }
+
+        func syncAfterCompositionEnded(in textView: HarnessTextView) {
+            guard !textView.hasMarkedText() else { return }
+            if parent.text != textView.string {
+                syncCommittedText(in: textView)
+            }
+        }
+
+        private func syncCommittedText(in textView: HarnessTextView) {
+            parent.text = textView.string
+            LiveMarkdownStyler.apply(to: textView, preferences: parent.preferences)
+            recordActiveRanges(in: textView)
+            textView.needsDisplay = true
+            textView.centerCaretIfTypewriterMode()
+            parent.onCaretOffsetChange(textView.selectedRange().location)
+
+            let slashTriggered = evaluateSlashTrigger(in: textView)
+            if !slashTriggered {
+                evaluateInlineCompletion(in: textView)
+            } else {
+                parent.onCompletionStateChange(nil)
+            }
+            parent.onSelectionBubbleChange(nil)
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let textView = notification.object as? HarnessTextView else { return }
+            // 关键：IME 组词期间移动拼音内光标绝不触发 SwiftUI @State 更新（否则会触发 updateNSView 打断输入法）
+            guard !textView.hasMarkedText() else { return }
+
+            let sel = textView.selectedRange()
+            parent.onCaretOffsetChange(sel.location)
+
+            // 当开启按行隐藏语法或段落专注模式，且光标切换到新行/新段时重刷样式
+            if (parent.preferences.hideSyntaxOnInactiveLines || parent.preferences.focusMode),
+               !textView.hasMarkedText() {
+                let ns = textView.string as NSString
+                let safeLoc = min(max(0, sel.location), ns.length)
+                let safeLen = min(max(0, sel.length), ns.length - safeLoc)
+                let safeRange = NSRange(location: safeLoc, length: safeLen)
+                let lineRange = ns.length > 0 ? ns.lineRange(for: safeRange) : NSRange(location: 0, length: 0)
+                let paraRange = ns.length > 0 ? ns.paragraphRange(for: safeRange) : NSRange(location: 0, length: 0)
+                if lineRange != lastActiveLineRange || paraRange != lastActiveParagraphRange {
+                    lastActiveLineRange = lineRange
+                    lastActiveParagraphRange = paraRange
+                    LiveMarkdownStyler.apply(to: textView, preferences: parent.preferences, activeSelection: safeRange)
+                }
+            }
+
+            if sel.length == 0 {
+                textView.centerCaretIfTypewriterMode()
+            }
+
+            let slashTriggered = evaluateSlashTrigger(in: textView)
+            if !slashTriggered {
+                evaluateInlineCompletion(in: textView)
+            } else {
+                parent.onCompletionStateChange(nil)
+            }
+            evaluateSelectionBubble(in: textView)
+        }
+
+        private func recordActiveRanges(in textView: HarnessTextView) {
+            let ns = textView.string as NSString
+            guard ns.length > 0 else {
+                lastActiveLineRange = NSRange(location: 0, length: 0)
+                lastActiveParagraphRange = NSRange(location: 0, length: 0)
+                return
+            }
+            let sel = textView.selectedRange()
+            let safeLoc = min(max(0, sel.location), ns.length)
+            let safeLen = min(max(0, sel.length), ns.length - safeLoc)
+            let safeRange = NSRange(location: safeLoc, length: safeLen)
+            lastActiveLineRange = ns.lineRange(for: safeRange)
+            lastActiveParagraphRange = ns.paragraphRange(for: safeRange)
+        }
+
+        @discardableResult
+        private func evaluateSlashTrigger(in textView: HarnessTextView) -> Bool {
+            guard textView.isEditable, !textView.hasMarkedText() else {
+                parent.onSlashStateChange(nil)
+                return false
+            }
+            let sel = textView.selectedRange()
+            guard sel.length == 0 else {
+                parent.onSlashStateChange(nil)
+                return false
+            }
+            let ns = textView.string as NSString
+            guard sel.location <= ns.length else {
+                parent.onSlashStateChange(nil)
+                return false
+            }
+            let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+            let prefixLen = sel.location - lineRange.location
+            guard prefixLen > 0 else {
+                parent.onSlashStateChange(nil)
+                return false
+            }
+            let beforeCaret = ns.substring(with: NSRange(location: lineRange.location, length: prefixLen))
+            guard let slashIdx = beforeCaret.lastIndex(of: "/") else {
+                parent.onSlashStateChange(nil)
+                return false
+            }
+            let query = String(beforeCaret[beforeCaret.index(after: slashIdx)...])
+            if query.contains(" ") || query.contains("\t") || query.count > 16 {
+                parent.onSlashStateChange(nil)
+                return false
+            }
+            let beforeSlash = beforeCaret[..<slashIdx]
+            let validTriggerPosition = beforeSlash.isEmpty || beforeSlash.last == " " || beforeSlash.last == "\t"
+            guard validTriggerPosition else {
+                parent.onSlashStateChange(nil)
+                return false
+            }
+
+            let slashOffsetInLine = (String(beforeSlash) as NSString).length
+            let replaceRange = NSRange(
+                location: lineRange.location + slashOffsetInLine,
+                length: sel.location - (lineRange.location + slashOffsetInLine)
+            )
+            if let rect = textView.rectInScrollView(forCharacterRange: NSRange(location: sel.location, length: 0)) {
+                parent.onSlashStateChange(
+                    SlashTriggerState(query: query, replaceRange: replaceRange, anchorRect: rect)
+                )
+                return true
+            }
+            parent.onSlashStateChange(nil)
+            return false
+        }
+
+        private func evaluateInlineCompletion(in textView: HarnessTextView) {
+            guard textView.isEditable, !textView.hasMarkedText() else {
+                parent.onCompletionStateChange(nil)
+                return
+            }
+            let sel = textView.selectedRange()
+            guard sel.length == 0 else {
+                parent.onCompletionStateChange(nil)
+                return
+            }
+            let ns = textView.string as NSString
+            guard sel.location <= ns.length else {
+                parent.onCompletionStateChange(nil)
+                return
+            }
+            let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+            let prefixLen = sel.location - lineRange.location
+            guard prefixLen > 0 else {
+                parent.onCompletionStateChange(nil)
+                return
+            }
+            let beforeCaret = ns.substring(with: NSRange(location: lineRange.location, length: prefixLen))
+
+            // 1) `[[` 双向笔记引用补全
+            if let rangeOfOpen = beforeCaret.range(of: "[[", options: .backwards) {
+                let query = String(beforeCaret[rangeOfOpen.upperBound...])
+                if !query.contains("]") && !query.contains("\n") && query.count <= 32 {
+                    let beforeOpen = String(beforeCaret[..<rangeOfOpen.lowerBound])
+                    let startOffset = lineRange.location + (beforeOpen as NSString).length
+                    let replaceRange = NSRange(location: startOffset, length: sel.location - startOffset)
+                    if let rect = textView.rectInScrollView(forCharacterRange: NSRange(location: sel.location, length: 0)) {
+                        parent.onCompletionStateChange(
+                            InlineCompletionState(kind: .wikiLink, query: query, replaceRange: replaceRange, anchorRect: rect)
+                        )
+                        return
+                    }
+                }
+            }
+
+            // 2) `#` 标签自动补全（避让行首 `# ` 标题输入）
+            if let hashIdx = beforeCaret.lastIndex(of: "#") {
+                let beforeHash = beforeCaret[..<hashIdx]
+                let query = String(beforeCaret[beforeCaret.index(after: hashIdx)...])
+                let validPrefix = beforeHash.isEmpty || beforeHash.last == " " || beforeHash.last == "\t"
+                // 行首单独输入 `#` 时不弹标签（防止干扰 `# 标题`）；空白后输入 `#` 或已键入首字符后立即联想
+                let isHeadingHazard = beforeHash.isEmpty && query.isEmpty
+                if validPrefix && !isHeadingHazard && !query.contains(" ") && !query.contains("\t") && !query.contains("#") && query.count <= 24 {
+                    let startOffset = lineRange.location + (String(beforeHash) as NSString).length
+                    let replaceRange = NSRange(location: startOffset, length: sel.location - startOffset)
+                    if let rect = textView.rectInScrollView(forCharacterRange: NSRange(location: sel.location, length: 0)) {
+                        parent.onCompletionStateChange(
+                            InlineCompletionState(kind: .tag, query: query, replaceRange: replaceRange, anchorRect: rect)
+                        )
+                        return
+                    }
+                }
+            }
+
+            parent.onCompletionStateChange(nil)
+        }
+
+        private func evaluateSelectionBubble(in textView: HarnessTextView) {
+            guard textView.isEditable, !textView.hasMarkedText() else {
+                parent.onSelectionBubbleChange(nil)
+                return
+            }
+            let sel = textView.selectedRange()
+            guard sel.length > 0 else {
+                parent.onSelectionBubbleChange(nil)
+                return
+            }
+            let ns = textView.string as NSString
+            guard NSMaxRange(sel) <= ns.length else {
+                parent.onSelectionBubbleChange(nil)
+                return
+            }
+            let selectedText = ns.substring(with: sel).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !selectedText.isEmpty,
+                  let rect = textView.rectInScrollView(forCharacterRange: sel) else {
+                parent.onSelectionBubbleChange(nil)
+                return
+            }
+            parent.onSelectionBubbleChange(
+                SelectionBubbleState(selectedText: selectedText, selectedRange: sel, anchorRect: rect)
+            )
+        }
+    }
+}
+
+// MARK: - 原生 AppKit 高级写作 NSTextView
+
+@MainActor
+final class HarnessTextView: NSTextView {
+    var placeholderText: String = ""
+    var preferences: EditorPreferences = EditorPreferences()
+    var topVerticalInset: CGFloat = 36
+    var onCommandEnter: (() -> Void)?
+    var onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)?
+    var onOpenWikiLink: ((String) -> Void)?
+    var isFloatingPickerActive: Bool = false
+    var onPickerNavigate: ((Int) -> Void)?
+    var onPickerCommit: (() -> Void)?
+    var onPickerDismiss: (() -> Void)?
+    var onCompositionFinished: (() -> Void)?
+
+    override func unmarkText() {
+        super.unmarkText()
+        needsDisplay = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.hasMarkedText() else { return }
+            self.onCompositionFinished?()
+        }
+    }
+
+    private static let taskLineRegex = try! NSRegularExpression(pattern: #"^(\s*)([-*])\s+\[([ xX])\](\s*)(.*)$"#)
+    private static let bulletLineRegex = try! NSRegularExpression(pattern: #"^(\s*)([-*+])(\s+)(.*)$"#)
+    private static let orderedLineRegex = try! NSRegularExpression(pattern: #"^(\s*)(\d+)\.(\s+)(.*)$"#)
+    private static let quoteLineRegex = try! NSRegularExpression(pattern: #"^(\s*)>(\s?)(.*)$"#)
+    private static let hrLineRegex = try! NSRegularExpression(pattern: #"^\s*(?:---+|\*\*\*+|___+)\s*$"#)
+    private static let linkRegex = try! NSRegularExpression(pattern: #"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)"#)
+    private static let wikiLinkRegex = try! NSRegularExpression(pattern: #"\[\[([^\[\]\n]+?)\]\]"#)
+    private static let bareURLRegex = try! NSRegularExpression(pattern: #"https?://[^\s\)\]>]+"#)
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        let vpHeight = enclosingScrollView?.bounds.height ?? 600
+        updateEditorialInsets(forWidth: newSize.width, viewportHeight: vpHeight)
+    }
+
+    func updateEditorialInsets(forWidth width: CGFloat, viewportHeight: CGFloat) {
+        let maxMeasure = CGFloat(preferences.measureWidth)
+        let horizontal = max(44, (width - maxMeasure) / 2)
+        let vertical: CGFloat = preferences.typewriterMode
+            ? max(topVerticalInset, viewportHeight * 0.40)
+            : topVerticalInset
+        let target = NSSize(width: horizontal, height: vertical)
+        if abs(textContainerInset.width - target.width) > 1 || abs(textContainerInset.height - target.height) > 1 {
+            textContainerInset = target
+        }
+    }
+
+    /// 打字机模式：平滑将当前光标行保持在视口中上部（44% 高度处）
+    func centerCaretIfTypewriterMode() {
+        guard preferences.typewriterMode,
+              !hasMarkedText(),
+              let layoutManager,
+              let textContainer,
+              let scrollView = enclosingScrollView else { return }
+
+        let ns = string as NSString
+        let caret = min(max(0, selectedRange().location), ns.length)
+        let caretRect: NSRect
+        if ns.length == 0 {
+            caretRect = NSRect(x: 0, y: textContainerOrigin.y, width: 2, height: CGFloat(preferences.fontSize) + 6)
+        } else {
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: min(caret, ns.length - 1))
+            var r = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 0), in: textContainer)
+            if r.height < 10 {
+                r = layoutManager.extraLineFragmentRect
+            }
+            r.origin.y += textContainerOrigin.y
+            caretRect = r
+        }
+
+        let clipBounds = scrollView.contentView.bounds
+        let targetY = max(0, caretRect.midY - clipBounds.height * 0.44)
+        let maxScrollY = max(0, frame.height - clipBounds.height)
+        let clampedY = min(targetY, maxScrollY)
+
+        if abs(clipBounds.origin.y - clampedY) > 4 {
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
+    /// 大纲目录跳转：将指定标题滚到视口舒适位置并聚焦编辑器
+    func jumpToCharacterOffset(_ offset: Int) {
+        let ns = string as NSString
+        let safeLoc = min(max(0, offset), ns.length)
+        setSelectedRange(NSRange(location: safeLoc, length: 0))
+        if let layoutManager, let textContainer, let scrollView = enclosingScrollView, ns.length > 0 {
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: min(safeLoc, ns.length - 1))
+            var r = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 0), in: textContainer)
+            r.origin.y += textContainerOrigin.y
+            let targetY = max(0, r.minY - 64)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        } else {
+            scrollRangeToVisible(NSRange(location: safeLoc, length: 0))
+        }
+        window?.makeFirstResponder(self)
+    }
+
+    // MARK: - 块级装饰绘制（引用左竖条 + 分割线细线）与占位符
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let layoutManager, let textContainer else { return }
+
+        let ns = string as NSString
+        guard ns.length > 0 else { return }
+
+        let origin = textContainerOrigin
+        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: rect, in: textContainer)
+        let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+
+        var cursor = visibleCharRange.location
+        let maxEnd = NSMaxRange(visibleCharRange)
+
+        while cursor < maxEnd && cursor < ns.length {
+            let lineRange = ns.lineRange(for: NSRange(location: cursor, length: 0))
+            let line = ns.substring(with: lineRange)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if trimmed.hasPrefix(">") {
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                lineRect.origin.x += origin.x
+                lineRect.origin.y += origin.y
+                let bar = NSRect(x: origin.x + 4, y: lineRect.minY + 3, width: 3, height: max(14, lineRect.height - 8))
+                NSColor.controlAccentColor.withAlphaComponent(0.35).setFill()
+                NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+            } else if Self.hrLineRegex.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) != nil {
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                lineRect.origin.y += origin.y
+                let ruleY = lineRect.midY
+                let ruleRect = NSRect(x: origin.x + 6, y: ruleY, width: max(120, textContainer.containerSize.width - 12), height: 1)
+                NSColor.separatorColor.withAlphaComponent(0.5).setFill()
+                ruleRect.fill()
+            }
+
+            cursor = NSMaxRange(lineRange)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if string.isEmpty, !placeholderText.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: LiveMarkdownStyler.makeBaseFont(
+                    family: preferences.fontFamily,
+                    size: CGFloat(preferences.fontSize),
+                    weight: .regular
+                ),
+                .foregroundColor: NSColor.placeholderTextColor.withAlphaComponent(0.55)
+            ]
+            let origin = NSPoint(
+                x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 5),
+                y: textContainerInset.height
+            )
+            placeholderText.draw(at: origin, withAttributes: attrs)
+        }
+    }
+
+    // MARK: - 坐标换算（给 SwiftUI 浮窗精确定位）
+
+    func rectInScrollView(forCharacterRange range: NSRange) -> CGRect? {
+        guard let layoutManager, let textContainer, let scrollView = enclosingScrollView else { return nil }
+        let ns = string as NSString
+        let safeLoc = min(max(0, range.location), ns.length)
+        let safeLen = min(max(0, range.length), ns.length - safeLoc)
+        let safeRange = NSRange(location: safeLoc, length: safeLen)
+
+        let rectInView: NSRect
+        if safeRange.length == 0 {
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: min(safeLoc, max(0, ns.length - 1)))
+            var r = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 0), in: textContainer)
+            if r.height < 12 {
+                r = layoutManager.extraLineFragmentRect
+            }
+            if r.isEmpty {
+                r = NSRect(x: 0, y: 0, width: 2, height: CGFloat(preferences.fontSize) + 6)
+            }
+            r.origin.x += textContainerOrigin.x
+            r.origin.y += textContainerOrigin.y
+            rectInView = r
+        } else {
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: safeRange, actualCharacterRange: nil)
+            var r = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            r.origin.x += textContainerOrigin.x
+            r.origin.y += textContainerOrigin.y
+            rectInView = r
+        }
+
+        return scrollView.convert(rectInView, from: self)
+    }
+
+    // MARK: - 快捷键与格式化（⌘B / ⌘I / ⌘E / ⌘⇧X / ⌘⇧H / ⌘⇧L / ⌘⌥1-3 / ⌘F）
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown, window?.firstResponder === self else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if key == "f" && flags == .command {
+            performTextFinderAction(NSTextFinder.Action.showFindInterface)
+            return true
+        }
+        if key == "f" && flags == [.command, .option] {
+            performTextFinderAction(NSTextFinder.Action.showReplaceInterface)
+            return true
+        }
+
+        guard isEditable else { return super.performKeyEquivalent(with: event) }
+
+        if flags == .command {
+            switch key {
+            case "b":
+                toggleInlineWrap("**")
+                return true
+            case "i":
+                toggleInlineWrap("*")
+                return true
+            case "e":
+                toggleInlineWrap("`")
+                return true
+            default:
+                break
+            }
+        }
+
+        if flags == [.command, .shift] {
+            switch key {
+            case "x":
+                toggleInlineWrap("~~")
+                return true
+            case "h":
+                toggleInlineWrap("==")
+                return true
+            case "l":
+                toggleCurrentLineTaskCheckbox()
+                return true
+            default:
+                break
+            }
+        }
+
+        if flags == [.command, .option] {
+            switch key {
+            case "1": toggleLineHeading(level: 1); return true
+            case "2": toggleLineHeading(level: 2); return true
+            case "3": toggleLineHeading(level: 3); return true
+            case "0": toggleLineHeading(level: 0); return true
+            default: break
+            }
+        }
+
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private func performTextFinderAction(_ action: NSTextFinder.Action) {
+        let item = NSMenuItem()
+        item.tag = action.rawValue
+        performFindPanelAction(item)
+    }
+
+    // MARK: - 键盘交互（浮窗补全导航、⌘↩、智能列表续行、Tab 缩进、选中智能包裹）
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // 1. `/` 斜杠菜单或 `[[`/`#` 自动补全键盘导航
+        if isFloatingPickerActive && !hasMarkedText() {
+            switch event.keyCode {
+            case 126: // Up
+                onPickerNavigate?(-1)
+                return
+            case 125: // Down
+                onPickerNavigate?(1)
+                return
+            case 36, 76: // Return / Enter
+                onPickerCommit?()
+                return
+            case 53: // Escape
+                onPickerDismiss?()
+                return
+            default:
+                break
+            }
+        }
+
+        // 2. ⌘↩ 快速提交 / 保存
+        if flags.contains(.command) && (event.keyCode == 36 || event.keyCode == 76) {
+            if let onCommandEnter {
+                onCommandEnter()
+                return
+            }
+        }
+
+        // 3. 智能列表 / 待办 / 引用续行（避让中文输入法组词态）
+        if isEditable && !hasMarkedText() && flags.isEmpty && (event.keyCode == 36 || event.keyCode == 76) {
+            if handleSmartReturn() {
+                return
+            }
+        }
+
+        // 4. Tab / ⇧Tab 列表缩进与反缩进
+        if isEditable && !hasMarkedText() && event.keyCode == 48 {
+            if flags.isEmpty && handleListIndent(outdent: false) {
+                return
+            }
+            if flags == .shift && handleListIndent(outdent: true) {
+                return
+            }
+        }
+
+        // 5. 选中文字时的智能配对包裹
+        if isEditable && !hasMarkedText() && selectedRange().length > 0,
+           !flags.contains(.command), !flags.contains(.control), !flags.contains(.option),
+           let chars = event.characters, chars.count == 1 {
+            let pairs: [String: (String, String)] = [
+                "*": ("*", "*"),
+                "`": ("`", "`"),
+                "~": ("~~", "~~"),
+                "=": ("==", "=="),
+                "(": ("(", ")"),
+                "[": ("[", "]"),
+                "\"": ("\"", "\""),
+                "“": ("“", "”")
+            ]
+            if let (open, close) = pairs[chars] {
+                wrapSelection(open: open, close: close)
+                return
+            }
+        }
+
+        super.keyDown(with: event)
+    }
+
+    private func handleSmartReturn() -> Bool {
+        let sel = selectedRange()
+        guard sel.length == 0 else { return false }
+        let ns = string as NSString
+        guard sel.location <= ns.length else { return false }
+
+        let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let rawLine = ns.substring(with: lineRange)
+        let lineNoNewline = rawLine.trimmingCharacters(in: CharacterSet.newlines)
+        let lineNS = lineNoNewline as NSString
+        let matchRange = NSRange(location: 0, length: lineNS.length)
+        let offsetInLine = sel.location - lineRange.location
+
+        if let m = Self.taskLineRegex.firstMatch(in: lineNoNewline, range: matchRange) {
+            let indent = lineNS.substring(with: m.range(at: 1))
+            let bullet = lineNS.substring(with: m.range(at: 2))
+            let body = lineNS.substring(with: m.range(at: 5)).trimmingCharacters(in: .whitespaces)
+            guard offsetInLine >= m.range(at: 5).location else { return false }
+            if body.isEmpty {
+                replaceTextWithUndo(in: NSRange(location: lineRange.location, length: lineNS.length), with: "")
+                return true
+            }
+            replaceTextWithUndo(in: sel, with: "\n\(indent)\(bullet) [ ] ")
+            return true
+        }
+
+        if let m = Self.bulletLineRegex.firstMatch(in: lineNoNewline, range: matchRange) {
+            let indent = lineNS.substring(with: m.range(at: 1))
+            let bullet = lineNS.substring(with: m.range(at: 2))
+            let body = lineNS.substring(with: m.range(at: 4)).trimmingCharacters(in: .whitespaces)
+            guard offsetInLine >= m.range(at: 4).location else { return false }
+            if body.isEmpty {
+                replaceTextWithUndo(in: NSRange(location: lineRange.location, length: lineNS.length), with: "")
+                return true
+            }
+            replaceTextWithUndo(in: sel, with: "\n\(indent)\(bullet) ")
+            return true
+        }
+
+        if let m = Self.orderedLineRegex.firstMatch(in: lineNoNewline, range: matchRange) {
+            let indent = lineNS.substring(with: m.range(at: 1))
+            let num = Int(lineNS.substring(with: m.range(at: 2))) ?? 1
+            let body = lineNS.substring(with: m.range(at: 4)).trimmingCharacters(in: .whitespaces)
+            guard offsetInLine >= m.range(at: 4).location else { return false }
+            if body.isEmpty {
+                replaceTextWithUndo(in: NSRange(location: lineRange.location, length: lineNS.length), with: "")
+                return true
+            }
+            replaceTextWithUndo(in: sel, with: "\n\(indent)\(num + 1). ")
+            return true
+        }
+
+        if let m = Self.quoteLineRegex.firstMatch(in: lineNoNewline, range: matchRange) {
+            let indent = lineNS.substring(with: m.range(at: 1))
+            let body = lineNS.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespaces)
+            guard offsetInLine >= m.range(at: 3).location else { return false }
+            if body.isEmpty {
+                replaceTextWithUndo(in: NSRange(location: lineRange.location, length: lineNS.length), with: "")
+                return true
+            }
+            replaceTextWithUndo(in: sel, with: "\n\(indent)> ")
+            return true
+        }
+
+        return false
+    }
+
+    private func handleListIndent(outdent: Bool) -> Bool {
+        let sel = selectedRange()
+        let ns = string as NSString
+        guard sel.location <= ns.length else { return false }
+        let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let line = ns.substring(with: lineRange)
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let isListLine = trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ")
+            || (trimmed.first?.isNumber == true && trimmed.contains(". "))
+        guard isListLine else { return false }
+
+        if outdent {
+            if line.hasPrefix("  ") {
+                replaceTextWithUndo(in: NSRange(location: lineRange.location, length: 2), with: "")
+                setSelectedRange(NSRange(location: max(lineRange.location, sel.location - 2), length: sel.length))
+                return true
+            } else if line.hasPrefix("\t") {
+                replaceTextWithUndo(in: NSRange(location: lineRange.location, length: 1), with: "")
+                setSelectedRange(NSRange(location: max(lineRange.location, sel.location - 1), length: sel.length))
+                return true
+            }
+            return true
+        } else {
+            replaceTextWithUndo(in: NSRange(location: lineRange.location, length: 0), with: "  ")
+            setSelectedRange(NSRange(location: sel.location + 2, length: sel.length))
+            return true
+        }
+    }
+
+    // MARK: - 格式化编辑原语（全 Undo 兼容）
+
+    func toggleInlineWrap(_ marker: String) {
+        guard isEditable else { return }
+        let sel = selectedRange()
+        let ns = string as NSString
+        let markerLen = (marker as NSString).length
+
+        if sel.length == 0 {
+            replaceTextWithUndo(in: sel, with: "\(marker)\(marker)")
+            setSelectedRange(NSRange(location: sel.location + markerLen, length: 0))
+            return
+        }
+
+        if sel.location >= markerLen && NSMaxRange(sel) + markerLen <= ns.length {
+            let before = ns.substring(with: NSRange(location: sel.location - markerLen, length: markerLen))
+            let after = ns.substring(with: NSRange(location: NSMaxRange(sel), length: markerLen))
+            if before == marker && after == marker {
+                let selected = ns.substring(with: sel)
+                let expanded = NSRange(location: sel.location - markerLen, length: sel.length + markerLen * 2)
+                replaceTextWithUndo(in: expanded, with: selected)
+                setSelectedRange(NSRange(location: sel.location - markerLen, length: sel.length))
+                return
+            }
+        }
+
+        let selected = ns.substring(with: sel)
+        if selected.hasPrefix(marker) && selected.hasSuffix(marker) && selected.count >= marker.count * 2 {
+            let inner = String(selected.dropFirst(marker.count).dropLast(marker.count))
+            replaceTextWithUndo(in: sel, with: inner)
+            setSelectedRange(NSRange(location: sel.location, length: (inner as NSString).length))
+        } else {
+            let wrapped = "\(marker)\(selected)\(marker)"
+            replaceTextWithUndo(in: sel, with: wrapped)
+            setSelectedRange(NSRange(location: sel.location + markerLen, length: sel.length))
+        }
+    }
+
+    func wrapSelection(open: String, close: String) {
+        let sel = selectedRange()
+        let ns = string as NSString
+        let selected = ns.substring(with: sel)
+        let wrapped = "\(open)\(selected)\(close)"
+        replaceTextWithUndo(in: sel, with: wrapped)
+        setSelectedRange(NSRange(location: sel.location + (open as NSString).length, length: sel.length))
+    }
+
+    func toggleLineHeading(level: Int) {
+        guard isEditable else { return }
+        let sel = selectedRange()
+        let ns = string as NSString
+        let lineRange = ns.lineRange(for: NSRange(location: min(sel.location, ns.length), length: 0))
+        let line = ns.substring(with: lineRange)
+        let hasNewline = line.hasSuffix("\n")
+        let body = hasNewline ? String(line.dropLast()) : line
+
+        var stripped = body
+        while stripped.hasPrefix("#") {
+            stripped.removeFirst()
+        }
+        stripped = stripped.trimmingCharacters(in: .whitespaces)
+
+        let targetPrefix = level > 0 ? String(repeating: "#", count: level) + " " : ""
+        let alreadySame = level > 0 && body.hasPrefix(targetPrefix)
+        let updatedBody = alreadySame ? stripped : "\(targetPrefix)\(stripped)"
+        let replacement = hasNewline ? "\(updatedBody)\n" : updatedBody
+
+        replaceTextWithUndo(in: lineRange, with: replacement)
+        setSelectedRange(NSRange(location: lineRange.location + (updatedBody as NSString).length, length: 0))
+    }
+
+    func toggleCurrentLineTaskCheckbox() {
+        guard isEditable else { return }
+        let sel = selectedRange()
+        let ns = string as NSString
+        let lineRange = ns.lineRange(for: NSRange(location: min(sel.location, ns.length), length: 0))
+        let line = ns.substring(with: lineRange)
+        let hasNewline = line.hasSuffix("\n")
+        let body = hasNewline ? String(line.dropLast()) : line
+        let bodyNS = body as NSString
+
+        let newBody: String
+        if let m = Self.taskLineRegex.firstMatch(in: body, range: NSRange(location: 0, length: bodyNS.length)) {
+            let indent = bodyNS.substring(with: m.range(at: 1))
+            let bullet = bodyNS.substring(with: m.range(at: 2))
+            let state = bodyNS.substring(with: m.range(at: 3))
+            let rest = bodyNS.substring(with: m.range(at: 5))
+            let toggled = state == " " ? "x" : " "
+            newBody = "\(indent)\(bullet) [\(toggled)] \(rest)"
+        } else {
+            let trimmed = body.trimmingCharacters(in: .whitespaces)
+            newBody = "- [ ] \(trimmed)"
+        }
+
+        let replacement = hasNewline ? "\(newBody)\n" : newBody
+        replaceTextWithUndo(in: lineRange, with: replacement)
+        setSelectedRange(NSRange(location: lineRange.location + (newBody as NSString).length, length: 0))
+    }
+
+    func applySnippetInsertion(snippet: String, replaceRange: NSRange, cursorBackOffset: Int) {
+        guard isEditable else { return }
+        let ns = string as NSString
+        guard NSMaxRange(replaceRange) <= ns.length else { return }
+        replaceTextWithUndo(in: replaceRange, with: snippet)
+        let endLoc = replaceRange.location + (snippet as NSString).length
+        let targetLoc = max(replaceRange.location, endLoc - cursorBackOffset)
+        setSelectedRange(NSRange(location: targetLoc, length: 0))
+    }
+
+    private func replaceTextWithUndo(in range: NSRange, with replacement: String) {
+        if shouldChangeText(in: range, replacementString: replacement) {
+            textStorage?.replaceCharacters(in: range, with: replacement)
+            didChangeText()
+        }
+    }
+
+    // MARK: - 鼠标交互（点击勾选待办 + ⌘点击打开链接 / 双向引用）
+
+    override func mouseDown(with event: NSEvent) {
+        let pointInView = convert(event.locationInWindow, from: nil)
+        let pointInContainer = NSPoint(
+            x: pointInView.x - textContainerOrigin.x,
+            y: pointInView.y - textContainerOrigin.y
+        )
+
+        if let layoutManager, let textContainer {
+            var fraction: CGFloat = 0
+            let charIndex = layoutManager.characterIndex(
+                for: pointInContainer,
+                in: textContainer,
+                fractionOfDistanceBetweenInsertionPoints: &fraction
+            )
+            let ns = string as NSString
+            if charIndex < ns.length {
+                if event.modifierFlags.contains(.command) {
+                    if let wikiTitle = wikiLinkAtCharacterIndex(charIndex, in: ns) {
+                        onOpenWikiLink?(wikiTitle)
+                        return
+                    }
+                    if let url = urlAtCharacterIndex(charIndex, in: ns) {
+                        NSWorkspace.shared.open(url)
+                        return
+                    }
+                }
+
+                if isEditable && toggleCheckboxIfClicked(at: charIndex, in: ns) {
+                    return
+                }
+            }
+        }
+
+        super.mouseDown(with: event)
+    }
+
+    private func toggleCheckboxIfClicked(at charIndex: Int, in ns: NSString) -> Bool {
+        let lineRange = ns.lineRange(for: NSRange(location: charIndex, length: 0))
+        let line = ns.substring(with: lineRange)
+        let lineNS = line as NSString
+        guard let m = Self.taskLineRegex.firstMatch(in: line, range: NSRange(location: 0, length: lineNS.length)) else {
+            return false
+        }
+        let bracketEnd = m.range(at: 3).location + 2
+        let offset = charIndex - lineRange.location
+        guard offset >= m.range(at: 2).location && offset <= bracketEnd else {
+            return false
+        }
+        let stateRange = NSRange(location: lineRange.location + m.range(at: 3).location, length: 1)
+        let current = ns.substring(with: stateRange)
+        let next = current == " " ? "x" : " "
+        replaceTextWithUndo(in: stateRange, with: next)
+        return true
+    }
+
+    private func wikiLinkAtCharacterIndex(_ charIndex: Int, in ns: NSString) -> String? {
+        let lineRange = ns.lineRange(for: NSRange(location: charIndex, length: 0))
+        let line = ns.substring(with: lineRange)
+        let offset = charIndex - lineRange.location
+        let lineNS = line as NSString
+        for m in Self.wikiLinkRegex.matches(in: line, range: NSRange(location: 0, length: lineNS.length)) {
+            if NSLocationInRange(offset, m.range) {
+                return lineNS.substring(with: m.range(at: 1))
+            }
+        }
+        return nil
+    }
+
+    private func urlAtCharacterIndex(_ charIndex: Int, in ns: NSString) -> URL? {
+        let lineRange = ns.lineRange(for: NSRange(location: charIndex, length: 0))
+        let line = ns.substring(with: lineRange)
+        let offset = charIndex - lineRange.location
+        let lineNS = line as NSString
+        let searchRange = NSRange(location: 0, length: lineNS.length)
+
+        for m in Self.linkRegex.matches(in: line, range: searchRange) {
+            if NSLocationInRange(offset, m.range) {
+                return URL(string: lineNS.substring(with: m.range(at: 2)))
+            }
+        }
+        for m in Self.bareURLRegex.matches(in: line, range: searchRange) {
+            if NSLocationInRange(offset, m.range) {
+                return URL(string: lineNS.substring(with: m.range))
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 粘贴与拖拽
+
+    override func paste(_ sender: Any?) {
+        if handleImagePasteboard(NSPasteboard.general) {
+            return
+        }
+        if isEditable,
+           selectedRange().length > 0,
+           let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           (raw.hasPrefix("http://") || raw.hasPrefix("https://")),
+           !raw.contains(where: { $0.isWhitespace }),
+           URL(string: raw) != nil {
+            let sel = selectedRange()
+            let selected = (string as NSString).substring(with: sel)
+            let linked = "[\(selected)](\(raw))"
+            replaceTextWithUndo(in: sel, with: linked)
+            setSelectedRange(NSRange(location: sel.location + (linked as NSString).length, length: 0))
+            return
+        }
+        super.paste(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if handleImagePasteboard(sender.draggingPasteboard) {
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+
+    private func handleImagePasteboard(_ pb: NSPasteboard) -> Bool {
+        guard isEditable, let handler = onImageDataReceived else { return false }
+
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff"]
+            let imageURLs = urls.filter { imageExts.contains($0.pathExtension.lowercased()) }
+            if !imageURLs.isEmpty {
+                for url in imageURLs {
+                    if let data = try? Data(contentsOf: url) {
+                        handler(data, url.pathExtension.lowercased()) { [weak self] snippet in
+                            self?.insertText(snippet, replacementRange: self?.selectedRange() ?? NSRange(location: 0, length: 0))
+                            self?.didChangeText()
+                        }
+                    }
+                }
+                return true
+            }
+        }
+
+        let hasPlainText = pb.string(forType: .string)?.isEmpty == false
+        if !hasPlainText {
+            if let png = pb.data(forType: .png) {
+                handler(png, "png") { [weak self] snippet in
+                    self?.insertText(snippet, replacementRange: self?.selectedRange() ?? NSRange(location: 0, length: 0))
+                    self?.didChangeText()
+                }
+                return true
+            }
+            if let tiff = pb.data(forType: .tiff),
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                handler(png, "png") { [weak self] snippet in
+                    self?.insertText(snippet, replacementRange: self?.selectedRange() ?? NSRange(location: 0, length: 0))
+                    self?.didChangeText()
+                }
+                return true
+            }
+        }
+        return false
+    }
+}

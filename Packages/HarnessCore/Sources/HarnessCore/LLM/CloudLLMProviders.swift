@@ -1,0 +1,467 @@
+import Foundation
+
+// MARK: - 1. OpenAI & OpenAI-Compatible Provider (OpenAI / DeepSeek / OpenRouter / Groq / vLLM)
+
+public struct OpenAICompatibleProvider: LLMProvider, EmbeddingProvider, Sendable {
+    public let providerName: String
+    public let baseURL: URL
+    public let apiKey: String
+    public let modelName: String
+
+    public init(
+        providerName: String = "OpenAI",
+        baseURLString: String = "https://api.openai.com/v1",
+        apiKey: String,
+        embeddingModel: String = "text-embedding-3-small"
+    ) {
+        self.providerName = providerName
+        self.baseURL = URL(string: baseURLString) ?? URL(string: "https://api.openai.com/v1")!
+        self.apiKey = apiKey
+        self.modelName = embeddingModel
+    }
+
+    public func checkHealth() async -> Bool {
+        guard !apiKey.isEmpty else { return false }
+        let url = baseURL.appendingPathComponent("models")
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 6
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    public func listModels() async throws -> [LLMModelInfo] {
+        guard !apiKey.isEmpty else {
+            throw LLMProviderError.connectionFailed("未配置 \(providerName) API Key")
+        }
+        let url = baseURL.appendingPathComponent("models")
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 10
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw LLMProviderError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+        }
+        let decoded = try JSONDecoder().decode(OpenAIModelsResponse.self, from: data)
+        return decoded.data.map { LLMModelInfo(name: $0.id) }.sorted { $0.name < $1.name }
+    }
+
+    public func streamChat(
+        messages: [LLMMessage],
+        options: LLMRequestOptions
+    ) -> AsyncThrowingStream<String, Error> {
+        let endpoint = baseURL.appendingPathComponent("chat/completions")
+        let key = apiKey
+        let body = OpenAIChatRequest(
+            model: options.model,
+            messages: messages.map { OpenAIChatMessage(role: $0.role.rawValue, content: $0.content) },
+            temperature: options.temperature,
+            stream: true
+        )
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard !key.isEmpty else {
+                        throw LLMProviderError.connectionFailed("未配置 \(providerName) API Key")
+                    }
+                    var req = URLRequest(url: endpoint)
+                    req.httpMethod = "POST"
+                    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try JSONEncoder().encode(body)
+                    req.timeoutInterval = 180
+
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                        var errBody = ""
+                        for try await line in bytes.lines { errBody.append(line) }
+                        throw LLMProviderError.httpError(statusCode: http.statusCode, body: errBody)
+                    }
+
+                    let decoder = JSONDecoder()
+                    for try await rawLine in bytes.lines {
+                        if Task.isCancelled { break }
+                        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard line.hasPrefix("data:") else { continue }
+                        let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        if payload == "[DONE]" { break }
+                        guard let data = payload.data(using: .utf8),
+                              let chunk = try? decoder.decode(OpenAIStreamChunk.self, from: data),
+                              let delta = chunk.choices.first?.delta.content,
+                              !delta.isEmpty else { continue }
+                        continuation.yield(delta)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch let err as LLMProviderError {
+                    continuation.finish(throwing: err)
+                } catch {
+                    continuation.finish(throwing: LLMProviderError.connectionFailed(error.localizedDescription))
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func embed(text: String) async throws -> [Float] {
+        guard !apiKey.isEmpty else {
+            throw LLMProviderError.connectionFailed("未配置 \(providerName) API Key")
+        }
+        let endpoint = baseURL.appendingPathComponent("embeddings")
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(OpenAIEmbeddingRequest(model: modelName, input: text))
+        req.timeoutInterval = 30
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw LLMProviderError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+        }
+        let decoded = try JSONDecoder().decode(OpenAIEmbeddingResponse.self, from: data)
+        return decoded.data.first?.embedding ?? []
+    }
+}
+
+// MARK: - 2. Anthropic Claude Native Provider (/v1/messages SSE)
+
+public struct AnthropicProvider: LLMProvider, Sendable {
+    public let providerName: String = "Anthropic Claude"
+    public let baseURL: URL
+    public let apiKey: String
+
+    public init(baseURLString: String = "https://api.anthropic.com/v1", apiKey: String) {
+        self.baseURL = URL(string: baseURLString) ?? URL(string: "https://api.anthropic.com/v1")!
+        self.apiKey = apiKey
+    }
+
+    public func checkHealth() async -> Bool {
+        !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func listModels() async throws -> [LLMModelInfo] {
+        [
+            LLMModelInfo(name: "claude-sonnet-4-5-20250929"),
+            LLMModelInfo(name: "claude-3-7-sonnet-latest"),
+            LLMModelInfo(name: "claude-3-5-haiku-latest")
+        ]
+    }
+
+    public func streamChat(
+        messages: [LLMMessage],
+        options: LLMRequestOptions
+    ) -> AsyncThrowingStream<String, Error> {
+        let endpoint = baseURL.appendingPathComponent("messages")
+        let key = apiKey
+        let systemPrompt = messages.filter { $0.role == .system }.map(\.content).joined(separator: "\n\n")
+        let dialog = messages
+            .filter { $0.role != .system }
+            .map { AnthropicMessage(role: $0.role == .assistant ? "assistant" : "user", content: $0.content) }
+        let payload = AnthropicRequest(
+            model: options.model,
+            maxTokens: 4096,
+            system: systemPrompt.isEmpty ? nil : systemPrompt,
+            messages: dialog,
+            temperature: options.temperature,
+            stream: true
+        )
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard !key.isEmpty else {
+                        throw LLMProviderError.connectionFailed("未配置 Anthropic API Key")
+                    }
+                    var req = URLRequest(url: endpoint)
+                    req.httpMethod = "POST"
+                    req.setValue(key, forHTTPHeaderField: "x-api-key")
+                    req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try JSONEncoder().encode(payload)
+                    req.timeoutInterval = 180
+
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                        var errBody = ""
+                        for try await line in bytes.lines { errBody.append(line) }
+                        throw LLMProviderError.httpError(statusCode: http.statusCode, body: errBody)
+                    }
+
+                    let decoder = JSONDecoder()
+                    for try await rawLine in bytes.lines {
+                        if Task.isCancelled { break }
+                        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard line.hasPrefix("data:") else { continue }
+                        let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        guard let data = jsonStr.data(using: .utf8),
+                              let event = try? decoder.decode(AnthropicStreamEvent.self, from: data) else { continue }
+                        if event.type == "content_block_delta", let text = event.delta?.text, !text.isEmpty {
+                            continuation.yield(text)
+                        } else if event.type == "message_stop" {
+                            break
+                        }
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch let err as LLMProviderError {
+                    continuation.finish(throwing: err)
+                } catch {
+                    continuation.finish(throwing: LLMProviderError.connectionFailed(error.localizedDescription))
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+// MARK: - 3. Google Gemini Native Provider (streamGenerateContent SSE + embedContent)
+
+public struct GeminiProvider: LLMProvider, EmbeddingProvider, Sendable {
+    public let providerName: String = "Google Gemini"
+    public let baseURL: URL
+    public let apiKey: String
+    public let modelName: String
+
+    public init(
+        baseURLString: String = "https://generativelanguage.googleapis.com/v1beta",
+        apiKey: String,
+        embeddingModel: String = "text-embedding-004"
+    ) {
+        self.baseURL = URL(string: baseURLString) ?? URL(string: "https://generativelanguage.googleapis.com/v1beta")!
+        self.apiKey = apiKey
+        self.modelName = embeddingModel
+    }
+
+    public func checkHealth() async -> Bool {
+        guard !apiKey.isEmpty else { return false }
+        var comps = URLComponents(url: baseURL.appendingPathComponent("models"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "key", value: apiKey)]
+        guard let url = comps?.url else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 6
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    public func listModels() async throws -> [LLMModelInfo] {
+        [
+            LLMModelInfo(name: "gemini-2.5-pro"),
+            LLMModelInfo(name: "gemini-2.5-flash"),
+            LLMModelInfo(name: "gemini-2.0-flash")
+        ]
+    }
+
+    public func streamChat(
+        messages: [LLMMessage],
+        options: LLMRequestOptions
+    ) -> AsyncThrowingStream<String, Error> {
+        let key = apiKey
+        let systemPrompt = messages.filter { $0.role == .system }.map(\.content).joined(separator: "\n\n")
+        let contents = messages.filter { $0.role != .system }.map { msg in
+            GeminiContent(
+                role: msg.role == .assistant ? "model" : "user",
+                parts: [GeminiPart(text: msg.content)]
+            )
+        }
+        let body = GeminiGenerateRequest(
+            systemInstruction: systemPrompt.isEmpty ? nil : GeminiContent(role: nil, parts: [GeminiPart(text: systemPrompt)]),
+            contents: contents,
+            generationConfig: GeminiGenerationConfig(temperature: options.temperature)
+        )
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard !key.isEmpty else {
+                        throw LLMProviderError.connectionFailed("未配置 Gemini API Key")
+                    }
+                    let path = "models/\(options.model):streamGenerateContent"
+                    var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+                    comps?.queryItems = [
+                        URLQueryItem(name: "alt", value: "sse"),
+                        URLQueryItem(name: "key", value: key)
+                    ]
+                    guard let endpoint = comps?.url else {
+                        throw LLMProviderError.invalidEndpoint(path)
+                    }
+                    var req = URLRequest(url: endpoint)
+                    req.httpMethod = "POST"
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try JSONEncoder().encode(body)
+                    req.timeoutInterval = 180
+
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                        var errBody = ""
+                        for try await line in bytes.lines { errBody.append(line) }
+                        throw LLMProviderError.httpError(statusCode: http.statusCode, body: errBody)
+                    }
+
+                    let decoder = JSONDecoder()
+                    for try await rawLine in bytes.lines {
+                        if Task.isCancelled { break }
+                        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard line.hasPrefix("data:") else { continue }
+                        let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        guard let data = jsonStr.data(using: .utf8),
+                              let chunk = try? decoder.decode(GeminiStreamResponse.self, from: data),
+                              let text = chunk.candidates?.first?.content?.parts?.first?.text,
+                              !text.isEmpty else { continue }
+                        continuation.yield(text)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch let err as LLMProviderError {
+                    continuation.finish(throwing: err)
+                } catch {
+                    continuation.finish(throwing: LLMProviderError.connectionFailed(error.localizedDescription))
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func embed(text: String) async throws -> [Float] {
+        guard !apiKey.isEmpty else {
+            throw LLMProviderError.connectionFailed("未配置 Gemini API Key")
+        }
+        let path = "models/\(modelName):embedContent"
+        var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "key", value: apiKey)]
+        guard let endpoint = comps?.url else {
+            throw LLMProviderError.invalidEndpoint(path)
+        }
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(
+            GeminiEmbedRequest(content: GeminiContent(role: nil, parts: [GeminiPart(text: text)]))
+        )
+        req.timeoutInterval = 30
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw LLMProviderError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+        }
+        let decoded = try JSONDecoder().decode(GeminiEmbedResponse.self, from: data)
+        return decoded.embedding.values
+    }
+}
+
+// MARK: - Wire DTOs
+
+private struct OpenAIModelsResponse: Decodable {
+    let data: [Item]
+    struct Item: Decodable { let id: String }
+}
+
+private struct OpenAIChatRequest: Encodable {
+    let model: String
+    let messages: [OpenAIChatMessage]
+    let temperature: Double
+    let stream: Bool
+}
+
+private struct OpenAIChatMessage: Encodable {
+    let role: String
+    let content: String
+}
+
+private struct OpenAIStreamChunk: Decodable {
+    let choices: [Choice]
+    struct Choice: Decodable {
+        let delta: Delta
+        struct Delta: Decodable { let content: String? }
+    }
+}
+
+private struct OpenAIEmbeddingRequest: Encodable {
+    let model: String
+    let input: String
+}
+
+private struct OpenAIEmbeddingResponse: Decodable {
+    let data: [Item]
+    struct Item: Decodable { let embedding: [Float] }
+}
+
+private struct AnthropicRequest: Encodable {
+    let model: String
+    let maxTokens: Int
+    let system: String?
+    let messages: [AnthropicMessage]
+    let temperature: Double
+    let stream: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case maxTokens = "max_tokens"
+        case system
+        case messages
+        case temperature
+        case stream
+    }
+}
+
+private struct AnthropicMessage: Encodable {
+    let role: String
+    let content: String
+}
+
+private struct AnthropicStreamEvent: Decodable {
+    let type: String
+    let delta: Delta?
+    struct Delta: Decodable { let text: String? }
+}
+
+private struct GeminiGenerateRequest: Encodable {
+    let systemInstruction: GeminiContent?
+    let contents: [GeminiContent]
+    let generationConfig: GeminiGenerationConfig
+
+    enum CodingKeys: String, CodingKey {
+        case systemInstruction = "system_instruction"
+        case contents
+        case generationConfig
+    }
+}
+
+private struct GeminiContent: Codable {
+    let role: String?
+    let parts: [GeminiPart]?
+}
+
+private struct GeminiPart: Codable {
+    let text: String?
+}
+
+private struct GeminiGenerationConfig: Encodable {
+    let temperature: Double
+}
+
+private struct GeminiStreamResponse: Decodable {
+    let candidates: [Candidate]?
+    struct Candidate: Decodable { let content: GeminiContent? }
+}
+
+private struct GeminiEmbedRequest: Encodable {
+    let content: GeminiContent
+}
+
+private struct GeminiEmbedResponse: Decodable {
+    let embedding: Values
+    struct Values: Decodable { let values: [Float] }
+}

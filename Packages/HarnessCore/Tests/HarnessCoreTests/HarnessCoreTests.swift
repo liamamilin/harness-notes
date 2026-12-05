@@ -1,0 +1,641 @@
+import Foundation
+import Testing
+@testable import HarnessCore
+
+struct MockLLMProvider: LLMProvider {
+    let providerName = "Mock"
+    let responseChunks: [String]
+
+    func listModels() async throws -> [LLMModelInfo] {
+        [LLMModelInfo(name: "mock-model")]
+    }
+
+    func checkHealth() async -> Bool { true }
+
+    func streamChat(
+        messages: [LLMMessage],
+        options: LLMRequestOptions
+    ) -> AsyncThrowingStream<String, Error> {
+        let chunks = responseChunks
+        return AsyncThrowingStream { continuation in
+            for chunk in chunks {
+                continuation.yield(chunk)
+            }
+            continuation.finish()
+        }
+    }
+}
+
+private func makeTempVaultLayout() throws -> VaultLayout {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("HarnessCoreTests-\(UUID().uuidString)", isDirectory: true)
+    let layout = VaultLayout(rootURL: dir)
+    try layout.ensureDirectoriesExist()
+    return layout
+}
+
+@Test("RawStreamStore 严格 Append-Only 写入并按月分片读取")
+func rawStreamAppendAndRead() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let store = try RawStreamStore(layout: layout)
+    let e1 = RawEntry(content: "第一条碎片：Event Sourcing 保证原始记录不可变", source: .quickCapture)
+    let e2 = RawEntry(content: "第二条摘录：Swift 6 Actor 隔离并发", source: .clipper)
+
+    let fileURL = try await store.append(e1)
+    _ = try await store.append(e2)
+
+    #expect(FileManager.default.fileExists(atPath: fileURL.path))
+    let all = try await store.readAll()
+    #expect(all.count == 2)
+
+    let cited = try await store.read(ids: [e1.id])
+    #expect(cited.count == 1)
+    #expect(cited.first?.content == e1.content)
+}
+
+@Test("IngestionActor 与 GRDB FTS5 支持中英文全文检索与全量重建")
+func ingestionAndFTS5Search() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let rawStore = try RawStreamStore(layout: layout)
+    let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let ingestion = IngestionActor(rawStore: rawStore, database: db)
+
+    _ = try await ingestion.ingest(content: "用本地 Ollama 跑轻量级摘要提取 #Ollama #本地化")
+    _ = try await ingestion.ingest(content: "锚点区文档锁定后 AI 只能发起 PR Diff 建议 #架构")
+
+    let ollamaHits = try await ingestion.search(query: "Ollama")
+    #expect(ollamaHits.count == 1)
+    #expect(ollamaHits.first?.entry.metadata["tags"]?.contains("Ollama") == true)
+
+    let cnHits = try await ingestion.search(query: "锚点区")
+    #expect(cnHits.count == 1)
+
+    // 模拟删除索引后从 raw/ 全量重建
+    let rebuilt = try await ingestion.syncIndexFromRawStream()
+    #expect(rebuilt.count == 2)
+    let count = try await db.countEntries()
+    #expect(count == 2)
+}
+
+@Test("AnchorStore 强制拦截后台 Agent 直接覆写锁定文档，仅允许 PR 审批合并")
+func anchorZoneLockIsolation() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let anchorStore = try AnchorStore(layout: layout)
+    let doc = try await anchorStore.createAnchor(
+        title: "系统架构原则",
+        markdown: "# 系统架构原则\n\n初始内容。",
+        isLocked: true
+    )
+
+    // 后台 Agent 直接写入必须被拒绝
+    do {
+        try await anchorStore.agentWrite(anchorID: doc.id, newContent: "恶意覆盖")
+        Issue.record("锁定锚点文档不应允许 agentWrite 成功")
+    } catch let error as AnchorStoreError {
+        if case .anchorLockedForAgentWrite = error {
+            // 符合预期
+        } else {
+            Issue.record("错误类型不匹配：\(error)")
+        }
+    }
+
+    // 提交 ChangeProposal 并经用户 Accept 合并
+    let proposal = ChangeProposal(
+        targetAnchorID: doc.id,
+        sourceRawEntryIDs: [],
+        rationale: "补充本地模型策略",
+        diffPatch: "+## 本地模型策略\n+优先使用 Ollama。",
+        proposedAddition: "## 本地模型策略\n优先使用 Ollama。"
+    )
+    _ = try await anchorStore.submitProposal(proposal)
+    let (updated, accepted) = try await anchorStore.acceptProposal(id: proposal.id)
+    #expect(accepted.status == .accepted)
+
+    let content = try await anchorStore.readContent(of: updated)
+    #expect(content.contains("优先使用 Ollama"))
+}
+
+@Test("PolicyStore YAML 持久化与 ViewCompilerActor 流式编译及纠偏")
+func policyAndViewCompilerFlow() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let rawStore = try RawStreamStore(layout: layout)
+    let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let policyStore = try PolicyStore(layout: layout)
+    let anchorStore = try AnchorStore(layout: layout)
+    let ingestion = IngestionActor(rawStore: rawStore, database: db)
+    let compiler = ViewCompilerActor(database: db, policyStore: policyStore, anchorStore: anchorStore)
+
+    var policy = try await policyStore.loadPolicy()
+    policy.styleRules.append("结论先行，每条不超过两句话")
+    try await policyStore.savePolicy(policy)
+    let reloaded = try await policyStore.loadPolicy()
+    #expect(reloaded.styleRules.contains("结论先行，每条不超过两句话"))
+
+    let entry = try await ingestion.ingest(content: "HarnessNotes 的核心是声明式管理而非手动建目录。")
+    let mock = MockLLMProvider(responseChunks: ["# 动态视图\n", "- 核心是声明式管理 `[#1]`"])
+
+    let compiled = try await compiler.compileView(
+        query: "梳理 HarnessNotes 核心思想",
+        layoutHint: .outline,
+        provider: mock,
+        model: "mock-model"
+    ) { _ in }
+
+    #expect(compiled.generatedMarkdown.contains("声明式管理"))
+    #expect(compiled.citedRawIDs.contains(entry.id))
+
+    let steerMock = MockLLMProvider(responseChunks: ["# 纠偏后视图\n", "- 拆分为哲学与工程两维度 `[#1]`"])
+    let (steered, diff) = try await compiler.steerView(
+        existing: compiled,
+        feedback: "拆分为哲学与工程两个维度",
+        recalledEntries: [entry],
+        provider: steerMock,
+        model: "mock-model"
+    ) { _ in }
+
+    #expect(steered.generatedMarkdown.contains("哲学与工程"))
+    #expect(diff.userFeedback == "拆分为哲学与工程两个维度")
+    let history = try await policyStore.loadSteeringHistory()
+    #expect(history.count == 1)
+}
+
+@Test("Nimbalyst 风格行内 DiffHunk 支持逐块替换接受与单独拒绝")
+func nimbalystHunkLevelAcceptAndReject() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let anchorStore = try AnchorStore(layout: layout)
+    let doc = try await anchorStore.createAnchor(
+        title: "架构原则",
+        markdown: "# 架构原则\n\n旧描述：等待完善。\n\n## 第二节\n保持不变。",
+        isLocked: true
+    )
+
+    let replaceHunk = DiffHunk(
+        originalText: "旧描述：等待完善。",
+        proposedText: "新描述：采用 Nimbalyst 行内 Diff 安全阀。",
+        rationale: "精确替换旧句子"
+    )
+    let rejectHunk = DiffHunk(
+        originalText: "",
+        proposedText: "## 不需要的第三节",
+        rationale: "测试被拒绝的新增块"
+    )
+
+    let proposal = ChangeProposal(
+        targetAnchorID: doc.id,
+        sourceRawEntryIDs: [],
+        rationale: "双块行内审查测试",
+        diffPatch: "",
+        hunks: [replaceHunk, rejectHunk]
+    )
+    _ = try await anchorStore.submitProposal(proposal)
+
+    // 先接受第 1 块替换
+    let (updatedDoc, afterAccept) = try await anchorStore.acceptHunk(proposalID: proposal.id, hunkID: replaceHunk.id)
+    #expect(afterAccept.status == .pending)
+    #expect(afterAccept.pendingHunkCount == 1)
+
+    // 再拒绝第 2 块新增
+    let afterReject = try await anchorStore.rejectHunk(proposalID: proposal.id, hunkID: rejectHunk.id)
+    #expect(afterReject.status == .accepted)
+    #expect(afterReject.pendingHunkCount == 0)
+
+    let finalContent = try await anchorStore.readContent(of: updatedDoc)
+    #expect(finalContent.contains("新描述：采用 Nimbalyst 行内 Diff 安全阀。"))
+    #expect(!finalContent.contains("旧描述：等待完善。"))
+    #expect(!finalContent.contains("不需要的第三节"))
+}
+
+@Test("Anchor 重命名、首行标题自动同步、删除清理及动态视图 ID 去重")
+func anchorLifecycleAndViewDeduplication() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let anchorStore = try AnchorStore(layout: layout)
+    let doc = try await anchorStore.createAnchor(
+        title: "新锚点 1",
+        markdown: "# 新锚点 1\n\n正文内容。",
+        isLocked: true
+    )
+
+    // 修改首行 `# 标题` 自动同步到元数据
+    let synced = try await anchorStore.saveUserEdit(
+        anchorID: doc.id,
+        newContent: "# 个人知识库设计哲学\n\n正文内容。"
+    )
+    #expect(synced.title == "个人知识库设计哲学")
+
+    // 显式重命名并同步首行
+    let renamed = try await anchorStore.renameAnchor(anchorID: doc.id, newTitle: "Harness 设计宪法")
+    #expect(renamed.title == "Harness 设计宪法")
+    let updatedMD = try await anchorStore.readContent(of: renamed)
+    #expect(updatedMD.hasPrefix("# Harness 设计宪法"))
+
+    // 关联 PR 在删除锚点时一并清理
+    let p = ChangeProposal(
+        targetAnchorID: doc.id,
+        sourceRawEntryIDs: [],
+        rationale: "测试",
+        diffPatch: "",
+        proposedAddition: "新增"
+    )
+    _ = try await anchorStore.submitProposal(p)
+    try await anchorStore.deleteAnchor(anchorID: doc.id)
+    #expect(try await anchorStore.listAnchors().isEmpty)
+    #expect(try await anchorStore.listProposals().isEmpty)
+
+    // 动态视图指定固定 ID 多次重编不产生重复项
+    let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let policyStore = try PolicyStore(layout: layout)
+    let compiler = ViewCompilerActor(database: db, policyStore: policyStore, anchorStore: anchorStore)
+    let fixedID = UUID()
+    let mock = MockLLMProvider(responseChunks: ["# 视图 v1"])
+    _ = try await compiler.compileView(id: fixedID, query: "测试去重", layoutHint: .outline, provider: mock, model: "mock") { _ in }
+    _ = try await compiler.compileView(id: fixedID, query: "测试去重", layoutHint: .timeline, provider: mock, model: "mock") { _ in }
+    let views = try await anchorStore.listSavedViews()
+    #expect(views.count == 1)
+    #expect(views.first?.id == fixedID)
+}
+
+@Test("DraftStore 草稿防丢持久化与 AssetStore 附件落盘")
+func draftAndAssetPersistence() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let draftStore = try DraftStore(layout: layout)
+    let d1 = SavedDraft(content: "尚未提交的灵感草稿")
+    let empty = SavedDraft(content: "   \n  ")
+    try await draftStore.saveDrafts([d1, empty])
+
+    let loaded = try await draftStore.loadDrafts()
+    #expect(loaded.count == 1)
+    #expect(loaded.first?.content == "尚未提交的灵感草稿")
+
+    let assetStore = try AssetStore(layout: layout)
+    let sampleBytes = Data([0x89, 0x50, 0x4E, 0x47])
+    let relPath = try await assetStore.saveAsset(data: sampleBytes, fileExtension: "png")
+    #expect(relPath.hasPrefix("raw/assets/"))
+    let absURL = assetStore.resolveURL(for: relPath)
+    #expect(FileManager.default.fileExists(atPath: absURL.path))
+}
+
+@Test("BookmarkStore 支持书签分组创建/重命名/排序/删除及文档收藏归类")
+func bookmarkFolderAndEntryManagement() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let store = try BookmarkStore(layout: layout)
+    let (projectFolder, _) = try await store.createFolder(name: "项目")
+    let (llmFolder, _) = try await store.createFolder(name: "大模型")
+
+    let anchorID = UUID()
+    let afterAdd = try await store.upsertEntry(
+        title: "核心架构宪法",
+        target: .anchor(anchorID),
+        folderID: projectFolder.id
+    )
+    #expect(afterAdd.folders.count == 2)
+    #expect(afterAdd.entries.count == 1)
+    #expect(afterAdd.entries.first?.folderID == projectFolder.id)
+
+    // 移动书签到「大模型」分组并重命名分组
+    let moved = try await store.upsertEntry(
+        title: "架构与模型",
+        target: .anchor(anchorID),
+        folderID: llmFolder.id
+    )
+    #expect(moved.entries.count == 1)
+    #expect(moved.entries.first?.folderID == llmFolder.id)
+    #expect(moved.entries.first?.title == "架构与模型")
+
+    let renamed = try await store.renameFolder(id: llmFolder.id, newName: "AI 研究")
+    #expect(renamed.folders.first { $0.id == llmFolder.id }?.name == "AI 研究")
+
+    // 删除分组时把书签安全释放到书签栏顶层
+    let afterDelete = try await store.deleteFolder(id: llmFolder.id, keepEntriesAtTopLevel: true)
+    #expect(afterDelete.folders.count == 1)
+    #expect(afterDelete.entries.count == 1)
+    #expect(afterDelete.entries.first?.folderID == nil)
+}
+
+struct MockSemanticEmbeddingProvider: EmbeddingProvider {
+    let modelName = "mock-embed-v1"
+
+    func embed(text: String) async throws -> [Float] {
+        // 模拟概念空间：维 0 = 认知/整理负担，维 1 = 本地模型/隐私，维 2 = 饮食/生活
+        var v: [Float] = [0.05, 0.05, 0.05]
+        if text.contains("图书管理员") || text.contains("整理") || text.contains("心智") || text.contains("目录") {
+            v[0] = 1.0
+        }
+        if text.contains("Ollama") || text.contains("本地") || text.contains("隐私") || text.contains("模型") {
+            v[1] = 1.0
+        }
+        if text.contains("咖啡") || text.contains("午饭") {
+            v[2] = 1.0
+        }
+        return v
+    }
+}
+
+@Test("本地向量存储与 Hybrid RRF 检索能在无字面重合时按语义准确召回")
+func hybridSemanticSearchAndExternalCacheLayout() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    // 验证同步友好模式下 SQLite 落在外部缓存目录，不污染 Vault
+    let syncLayout = VaultLayout(rootURL: layout.rootURL, useExternalCacheIndex: true)
+    #expect(!syncLayout.databaseFileURL.path.hasPrefix(layout.rootURL.path))
+
+    let rawStore = try RawStreamStore(layout: layout)
+    let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let ingestion = IngestionActor(rawStore: rawStore, database: db)
+    let embedder = MockSemanticEmbeddingProvider()
+
+    let e1 = try await ingestion.ingest(content: "传统笔记软件把人变成图书管理员，每天疲于建文件夹。")
+    _ = try await ingestion.ingest(content: "下午喝了一杯手冲美式咖啡。")
+
+    let embeddedCount = try await ingestion.backfillMissingEmbeddings(provider: embedder)
+    #expect(embeddedCount == 2)
+
+    // 查询“整理心智负担”：与原文“图书管理员”无完全相同词，靠语义向量应排第一！
+    let hits = try await ingestion.hybridSearch(
+        query: "整理心智负担",
+        embeddingProvider: embedder,
+        embeddingModelKey: embedder.modelName,
+        limit: 5
+    )
+    #expect(hits.first?.entry.id == e1.id)
+    #expect(hits.first?.matchKind == .semantic || hits.first?.matchKind == .hybrid)
+
+    // 验证 AppleNLEmbeddingProvider 离线零配置向量化可用
+    let appleEmbedder = AppleNLEmbeddingProvider()
+    let vec = try await appleEmbedder.embed(text: "HarnessNotes 个人认知操作系统")
+    #expect(!vec.isEmpty)
+}
+
+@Test("GardeningActor 完成流沙区聚类、苏格拉底冲突探测、锁定锚点自动 PR 且全量重编不伤原始流与书签")
+func gardeningReconciliationAndSafeRebuild() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let rawStore = try RawStreamStore(layout: layout)
+    let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let policyStore = try PolicyStore(layout: layout)
+    let anchorStore = try AnchorStore(layout: layout)
+    let bookmarkStore = try BookmarkStore(layout: layout)
+    let ingestion = IngestionActor(rawStore: rawStore, database: db)
+    let gardening = try GardeningActor(
+        layout: layout,
+        rawStore: rawStore,
+        database: db,
+        policyStore: policyStore,
+        anchorStore: anchorStore
+    )
+
+    _ = try await ingestion.ingest(content: "HarnessNotes 必须本地优先，所有核心架构文档都应该锁定保护 #架构")
+    _ = try await ingestion.ingest(content: "但有时我也希望在手机上随时翻看这些架构笔记，本地优先和多端便利之间怎么平衡？ #架构 #同步")
+
+    let anchor = try await anchorStore.createAnchor(
+        title: "HarnessNotes 架构设计",
+        markdown: "# HarnessNotes 架构设计\n\n初始架构草案。",
+        isLocked: true
+    )
+    let (_, _) = try await bookmarkStore.createFolder(name: "核心项目")
+
+    let mockLLM = MockLLMProvider(responseChunks: [
+        """
+        [{"title":"本地优先与同步权衡","summary":"本地主权与多端便捷访问的张力","entry_indices":[1,2],"keywords":["架构","同步"]}]
+        """
+    ])
+
+    let report = try await gardening.runReconciliationCycle(
+        trigger: "test",
+        provider: mockLLM,
+        model: "mock-model"
+    )
+    #expect(report.processedEntryCount == 2)
+    #expect(report.topicsGenerated >= 1)
+    #expect(report.proposalsGenerated == 1)
+
+    // 锚点原文绝不能被后台园艺直接修改！
+    let unchangedAnchorText = try await anchorStore.readContent(of: anchor)
+    #expect(unchangedAnchorText == "# HarnessNotes 架构设计\n\n初始架构草案。")
+
+    // 应已生成待审 ChangeProposal
+    let proposals = try await anchorStore.listProposals()
+    #expect(proposals.count == 1)
+    #expect(proposals.first?.pendingHunkCount == 1)
+
+    // 验证一键全量重编 compiled/ 绝不损伤 raw/ 与 policy/bookmarks.json
+    let rebuildReport = try await gardening.rebuildCompiledKnowledge(provider: mockLLM, model: "mock-model")
+    #expect(rebuildReport.trigger == "rebuild")
+    #expect(try await rawStore.readAll().count == 2)
+    #expect(try await bookmarkStore.load().folders.count == 1)
+}
+
+@Test("Milestone 4：编辑后再接受、原文段落精准替换、版本历史快照回滚与 Markdown 批量导入")
+func milestone4HistoryEditAcceptSurgicalReplaceAndImport() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let rawStore = try RawStreamStore(layout: layout)
+    let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let policyStore = try PolicyStore(layout: layout)
+    let anchorStore = try AnchorStore(layout: layout)
+    let bookmarkStore = try BookmarkStore(layout: layout)
+    let ingestion = IngestionActor(rawStore: rawStore, database: db)
+    let compiler = ViewCompilerActor(database: db, policyStore: policyStore, anchorStore: anchorStore)
+
+    // 1. 精准段落替换提案
+    let doc = try await anchorStore.createAnchor(
+        title: "产品原则",
+        markdown: "# 产品原则\n\n原始句子：先堆满功能再说。\n\n保留尾段。",
+        isLocked: true
+    )
+
+    let replaceMock = MockLLMProvider(responseChunks: [
+        """
+        {"mode":"replace","original_quote":"原始句子：先堆满功能再说。","proposed_text":"核心原则：克制做减法，让写作回归纯粹。","rationale":"更贴合极简理念"}
+        """
+    ])
+
+    let proposal = try await compiler.proposeAnchorInlineEdit(
+        anchor: doc,
+        currentMarkdown: try await anchorStore.readContent(of: doc),
+        instruction: "把第一句改成极简克制风格",
+        provider: replaceMock,
+        model: "mock"
+    )
+    #expect(proposal.hunks.count == 1)
+    #expect(proposal.hunks[0].isReplacement == true)
+    #expect(proposal.hunks[0].originalText == "原始句子：先堆满功能再说。")
+
+    // 2. 编辑后再接受（Edit & Accept）并验证自动生成 File History 快照
+    let (afterEditAccept, _) = try await anchorStore.acceptHunk(
+        proposalID: proposal.id,
+        hunkID: proposal.hunks[0].id,
+        editedProposedText: "核心原则：少即是多，让写作回归纯粹。"
+    )
+    let updatedText = try await anchorStore.readContent(of: afterEditAccept)
+    #expect(updatedText.contains("少即是多"))
+    #expect(!updatedText.contains("先堆满功能"))
+
+    let snapshots = try await anchorStore.listSnapshots(anchorID: doc.id)
+    #expect(snapshots.count == 1)
+    #expect(snapshots[0].content.contains("先堆满功能再说"))
+
+    // 3. 恢复历史快照（无损回滚）
+    let (_, restoredContent) = try await anchorStore.restoreSnapshot(anchorID: doc.id, snapshotID: snapshots[0].id)
+    #expect(restoredContent.contains("先堆满功能再说"))
+    #expect((try await anchorStore.listSnapshots(anchorID: doc.id)).count == 2)
+
+    // 4. Markdown 文件夹批量导入（去除 YAML frontmatter 并自动创建书签分组）
+    let importDir = layout.rootURL.appendingPathComponent("external_obsidian_pack", isDirectory: true)
+    try FileManager.default.createDirectory(at: importDir, withIntermediateDirectories: true)
+    let sampleMD = """
+    ---
+    tags: [pkm]
+    ---
+    # 导入测试笔记
+
+    这是从外部迁移过来的正文。
+    """
+    try sampleMD.write(to: importDir.appendingPathComponent("note1.md"), atomically: true, encoding: .utf8)
+
+    let report = try await MarkdownTransfer.importURLs(
+        [importDir],
+        mode: .asAnchors,
+        ingestion: ingestion,
+        anchorStore: anchorStore,
+        bookmarkStore: bookmarkStore
+    )
+    #expect(report.importedCount == 1)
+    #expect(report.createdFolderName == "external_obsidian_pack")
+    #expect((try await bookmarkStore.load().folders).contains { $0.name == "external_obsidian_pack" })
+}
+
+@Test("OpenCodeGoProvider 免费模型识别、优先级排序、会话 ID 规范化与 .env 解析")
+func openCodeGoFreeModelDiscoveryAndEnvParsing() throws {
+    #expect(OpenCodeGoProvider.isFreeModel("big-pickle"))
+    #expect(OpenCodeGoProvider.isFreeModel("minimax-m2.5-free"))
+    #expect(OpenCodeGoProvider.isFreeModel("opencode/glm-4.5:free"))
+    #expect(!OpenCodeGoProvider.isFreeModel("deepseek-v4.1-flash"))
+    #expect(!OpenCodeGoProvider.isFreeModel("bge-m3-free"))
+    #expect(!OpenCodeGoProvider.isFreeModel("text-embedding-free"))
+
+    let sorted = OpenCodeGoProvider.sortFreeModels([
+        "minimax-vl-free",
+        "minimax-m2.5-free",
+        "qwen3-free",
+        "deepseek-chat-free",
+        "big-pickle"
+    ])
+    #expect(sorted.first == "deepseek-chat-free")
+    #expect(sorted.last == "minimax-vl-free")
+
+    #expect(OpenCodeGoProvider.normalizeSessionID("abc-123") == "ses_abc-123")
+    #expect(OpenCodeGoProvider.normalizeSessionID("ses_keep_me") == "ses_keep_me")
+    #expect(OpenCodeGoProvider.normalizeSessionID(nil).hasPrefix("ses_"))
+
+    // .env 文件解析
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("opencode-env-\(UUID().uuidString).env")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    try """
+    # comment
+    export OPENCODE_API_KEY="sk-test-demo-key"
+    """.write(to: tmp, atomically: true, encoding: .utf8)
+    #expect(OpenCodeGoKeyResolver.resolve(explicitKey: nil, customEnvFile: tmp.path) != "")
+
+    // 旧版路由 JSON（无 openCodeGoBaseURL 字段）应能向后兼容解码
+    let legacyJSON = """
+    {"ollamaBaseURL":"http://127.0.0.1:11434","openAIBaseURL":"https://api.openai.com/v1","anthropicBaseURL":"https://api.anthropic.com/v1","geminiBaseURL":"https://generativelanguage.googleapis.com/v1beta","compatibleBaseURL":"https://api.deepseek.com/v1","reasoningRoute":{"provider":"ollama","model":"qwen3.5:9b-mlx"},"fastRoute":{"provider":"ollama","model":"qwen3.5:2b"},"embeddingBackend":"appleOnDevice","ollamaEmbeddingModel":"nomic-embed-text","openAIEmbeddingModel":"text-embedding-3-small","geminiEmbeddingModel":"text-embedding-004"}
+    """
+    let decoded = try JSONDecoder().decode(ModelRouterConfig.self, from: Data(legacyJSON.utf8))
+    #expect(decoded.openCodeGoBaseURL == OpenCodeGoProvider.defaultBaseURL)
+    #expect(decoded.reasoningRoute.provider == .ollama)
+}
+
+private final class ScriptedMultiTurnLLMProvider: LLMProvider, @unchecked Sendable {
+    let providerName = "ScriptedMock"
+    private let turns: [String]
+    private var cursor = 0
+
+    init(turns: [String]) {
+        self.turns = turns
+    }
+
+    func listModels() async throws -> [LLMModelInfo] { [LLMModelInfo(name: "scripted")] }
+    func checkHealth() async -> Bool { true }
+
+    func streamChat(messages: [LLMMessage], options: LLMRequestOptions) -> AsyncThrowingStream<String, Error> {
+        let reply = cursor < turns.count ? turns[cursor] : "完成。"
+        cursor += 1
+        return AsyncThrowingStream { continuation in
+            continuation.yield(reply)
+            continuation.finish()
+        }
+    }
+}
+
+@Test("AgentHarnessEngine 支持多步工具调用串联、标签剥离与实时轨迹回调")
+func agentHarnessMultiStepToolLoop() async throws {
+    let rawCalls = """
+    <tool_call>{"name": "open_raw_entry", "arguments": {"index": 1, "mode": "promote_to_anchor"}}</tool_call>
+    <tool_call>{"name": "bookmark_document", "arguments": {"title": "Language 学习", "folder": "思考与研究"}}</tool_call>
+    """
+    let parsed = AgentHarnessEngine.parseToolCalls(from: rawCalls)
+    #expect(parsed.count == 2)
+    #expect(parsed[0].name == "open_raw_entry")
+    #expect(parsed[0].int("index") == 1)
+    #expect(parsed[0].string("mode") == "promote_to_anchor")
+    #expect(parsed[1].name == "bookmark_document")
+    #expect(parsed[1].string("folder") == "思考与研究")
+
+    let provider = ScriptedMultiTurnLLMProvider(turns: [
+        rawCalls,
+        "已将「Language 学习」转为受保护笔记并收藏到「思考与研究」。"
+    ])
+    let snapshot = HarnessWorkspaceSnapshot(
+        activeTabDescription: "纯净写作页",
+        recentEntries: [
+            HarnessWorkspaceSnapshot.RawSummary(index: 1, id: UUID(), timestamp: "2026-12-05 17:42", snippet: "# Language 学习")
+        ],
+        bookmarkFolders: ["核心项目", "思考与研究"]
+    )
+
+    let engine = AgentHarnessEngine(maxSteps: 4)
+    let result = try await engine.runTurn(
+        userPrompt: "把刚才写的 Language 学习转成笔记并收藏到思考与研究",
+        workspaceSnapshot: snapshot,
+        recalledEntries: [],
+        conversationHistory: [],
+        provider: provider,
+        model: "scripted",
+        executeTool: { call in
+            AgentToolExecutionResult(toolName: call.name, ok: true, summary: "执行成功:\(call.name)", output: "ok")
+        }
+    )
+
+    #expect(result.toolTraces.count == 2)
+    #expect(result.toolTraces[0].toolName == "open_raw_entry")
+    #expect(result.toolTraces[1].toolName == "bookmark_document")
+    #expect(result.finalAnswer.contains("思考与研究"))
+    #expect(!result.finalAnswer.contains("<tool_call>"))
+}
+
+
+
+
+
+
+
+
