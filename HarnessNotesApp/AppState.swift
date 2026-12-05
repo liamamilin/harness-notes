@@ -149,6 +149,46 @@ enum AIMentionTarget: Identifiable, Hashable, Codable {
     }
 }
 
+struct BookmarkFolderTreeItem: Identifiable, Hashable {
+    let folder: BookmarkFolder
+    let depth: Int
+    let pathLabel: String
+
+    var id: UUID { folder.id }
+
+    var indentedLabel: String {
+        guard depth > 0 else { return folder.name }
+        return String(repeating: "　", count: depth) + "└ " + folder.name
+    }
+}
+
+enum BookmarkDragPayload {
+    static let folderPrefix = "harness-bookmark-folder:"
+    static let entryPrefix = "harness-bookmark-entry:"
+
+    case folder(UUID)
+    case entry(UUID)
+
+    var rawValue: String {
+        switch self {
+        case .folder(let id): return "\(Self.folderPrefix)\(id.uuidString)"
+        case .entry(let id): return "\(Self.entryPrefix)\(id.uuidString)"
+        }
+    }
+
+    init?(rawValue: String) {
+        if rawValue.hasPrefix(Self.folderPrefix),
+           let id = UUID(uuidString: String(rawValue.dropFirst(Self.folderPrefix.count))) {
+            self = .folder(id)
+        } else if rawValue.hasPrefix(Self.entryPrefix),
+                  let id = UUID(uuidString: String(rawValue.dropFirst(Self.entryPrefix.count))) {
+            self = .entry(id)
+        } else {
+            return nil
+        }
+    }
+}
+
 struct WorkspaceTabsSession: Codable {
     let tabs: [BrowserTab]
     let activeTabID: UUID
@@ -191,6 +231,13 @@ struct EditorPreferences: Codable, Equatable, Sendable {
     var showOutline: Bool = false
 }
 
+enum SettingsTab: Hashable {
+    case models
+    case completion
+    case embeddings
+    case vault
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -199,6 +246,7 @@ final class AppState {
     var activeTabID: UUID
     var tabHistory: [UUID] = []
     var historyCursor: Int = -1
+    var selectedSettingsTab: SettingsTab = .models
 
     // MARK: - 悬浮命令栏 (⌘K) & 书签系统（分组 + 收藏条目）
     var showCommandPalette: Bool = false
@@ -208,8 +256,9 @@ final class AppState {
     var bookmarkFolders: [BookmarkFolder] = []
     var bookmarkEntries: [BookmarkEntry] = []
 
-    // MARK: - 写作排版与沉浸模式偏好
+    // MARK: - 写作排版、行内补全与沉浸模式偏好
     var editorPrefs: EditorPreferences = EditorPreferences()
+    var completionSettings: CompletionSettings = .default
     var isZenMode: Bool = false
 
     // MARK: - 多写作标签独立草稿（支持防丢自动暂存）
@@ -346,6 +395,7 @@ final class AppState {
     private var fileWatcher: VaultFileWatcher?
     private var lastInternalWriteAt: Date = .distantPast
     private var lastAutoSnapshotAtByAnchor: [UUID: Date] = [:]
+    private let inlineCompletionCache = InlineCompletionCache()
 
     // MARK: - Computed Helpers
 
@@ -449,6 +499,63 @@ final class AppState {
         }
     }
 
+    var topLevelBookmarkFolders: [BookmarkFolder] {
+        bookmarkFolders.filter { $0.parentID == nil }
+    }
+
+    func childBookmarkFolders(of parentID: UUID?) -> [BookmarkFolder] {
+        bookmarkFolders.filter { $0.parentID == parentID }
+    }
+
+    func ancestorChain(forFolder id: UUID) -> [BookmarkFolder] {
+        var chain: [BookmarkFolder] = []
+        var visited: Set<UUID> = []
+        var cursor: UUID? = id
+        while let currentID = cursor,
+              visited.insert(currentID).inserted,
+              let folder = bookmarkFolders.first(where: { $0.id == currentID }) {
+            chain.append(folder)
+            cursor = folder.parentID
+        }
+        return chain.reversed()
+    }
+
+    func folderPathLabel(for id: UUID) -> String {
+        let names = ancestorChain(forFolder: id).map(\.name)
+        return names.isEmpty ? "书签栏顶层" : names.joined(separator: " / ")
+    }
+
+    func flattenedBookmarkFolders(excluding excludedSubtreeRootID: UUID? = nil) -> [BookmarkFolderTreeItem] {
+        let excludedIDs: Set<UUID> = excludedSubtreeRootID.map {
+            BookmarkStore.descendantFolderIDs(of: $0, in: bookmarkFolders)
+        } ?? []
+
+        var result: [BookmarkFolderTreeItem] = []
+        var visited: Set<UUID> = []
+
+        func walk(parentID: UUID?, depth: Int, prefixNames: [String]) {
+            guard depth <= 12 else { return }
+            for folder in childBookmarkFolders(of: parentID) {
+                guard !excludedIDs.contains(folder.id), visited.insert(folder.id).inserted else { continue }
+                let names = prefixNames + [folder.name]
+                result.append(BookmarkFolderTreeItem(
+                    folder: folder,
+                    depth: depth,
+                    pathLabel: names.joined(separator: " / ")
+                ))
+                walk(parentID: folder.id, depth: depth + 1, prefixNames: names)
+            }
+        }
+
+        walk(parentID: nil, depth: 0, prefixNames: [])
+        return result
+    }
+
+    func canMoveBookmarkFolder(_ folderID: UUID, toParent parentID: UUID?) -> Bool {
+        guard let parentID else { return true }
+        return !BookmarkStore.isDescendant(parentID, of: folderID, in: bookmarkFolders)
+    }
+
     var topLevelBookmarks: [BookmarkEntry] {
         bookmarkEntries.filter { $0.folderID == nil }
     }
@@ -457,8 +564,16 @@ final class AppState {
         bookmarkEntries.filter { $0.folderID == folderID }
     }
 
+    func bookmarksRecursively(inFolder folderID: UUID) -> [BookmarkEntry] {
+        let subtreeIDs = BookmarkStore.descendantFolderIDs(of: folderID, in: bookmarkFolders)
+        return bookmarkEntries.filter { entry in
+            guard let fid = entry.folderID else { return false }
+            return subtreeIDs.contains(fid)
+        }
+    }
+
     func pendingHunkCount(inFolder folderID: UUID) -> Int {
-        bookmarks(inFolder: folderID).reduce(0) { acc, entry in
+        bookmarksRecursively(inFolder: folderID).reduce(0) { acc, entry in
             if case .anchor(let id) = entry.target {
                 return acc + pendingHunkCount(forAnchor: id)
             }
@@ -492,6 +607,14 @@ final class AppState {
             loadedRouterConfig.reasoningRoute = ModelRouteTarget(provider: .openCodeGo, model: OpenCodeGoProvider.autoFreeModel)
             loadedRouterConfig.fastRoute = ModelRouteTarget(provider: .openCodeGo, model: OpenCodeGoProvider.autoFreeModel)
             UserDefaults.standard.set(true, forKey: "HarnessNotes.migratedOpenCodeGoFree.v1")
+            if let encoded = try? JSONEncoder().encode(loadedRouterConfig) {
+                UserDefaults.standard.set(encoded, forKey: "HarnessNotes.routerConfig")
+            }
+        }
+        // 将行内补全快速轨与主力 AI 助手保持一致（切回 OpenCode Go，暂不走 DeepSeek 直连 API）
+        if !UserDefaults.standard.bool(forKey: "HarnessNotes.restoreFastRouteOpenCodeGo.v1") {
+            loadedRouterConfig.fastRoute = loadedRouterConfig.reasoningRoute
+            UserDefaults.standard.set(true, forKey: "HarnessNotes.restoreFastRouteOpenCodeGo.v1")
             if let encoded = try? JSONEncoder().encode(loadedRouterConfig) {
                 UserDefaults.standard.set(encoded, forKey: "HarnessNotes.routerConfig")
             }
@@ -556,6 +679,149 @@ final class AppState {
     func toggleZenMode() {
         isZenMode.toggle()
         showToast(isZenMode ? "已进入纯净写作模式（⌘⇧\\ 退出）" : "已退出纯净写作模式")
+    }
+
+    // MARK: - 行内幽灵字补全风格管理与轻量快轨请求
+
+    func updateCompletionSettings(_ mutate: (inout CompletionSettings) -> Void) {
+        mutate(&completionSettings)
+        completionSettings.debounceMilliseconds = min(1500, max(250, completionSettings.debounceMilliseconds))
+        completionSettings.pauseMilliseconds = min(2500, max(500, completionSettings.pauseMilliseconds))
+        completionSettings.maxPromptTokens = min(32768, max(256, completionSettings.maxPromptTokens))
+        completionSettings.maxOutputTokens = completionSettings.maxOutputTokens <= 0 ? 0 : min(16384, max(16, completionSettings.maxOutputTokens))
+        let latest = completionSettings
+        UserDefaults.standard.set(latest.activeStyleID, forKey: "HarnessNotes.completionActiveStyleID")
+        lastInternalWriteAt = Date()
+        Task {
+            do {
+                try await policyStore?.saveCompletionSettings(latest)
+            } catch {
+                lastErrorMessage = "保存补全风格失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func selectCompletionTriggerMode(_ mode: CompletionTriggerMode) {
+        updateCompletionSettings { $0.triggerMode = mode }
+        showToast("行内补全已切至「\(mode.displayName)」")
+    }
+
+    func selectCompletionStyle(_ styleID: String) {
+        updateCompletionSettings { $0.activeStyleID = styleID }
+        showToast("行内补全风格已切至「\(completionSettings.activeStyle.name)」")
+    }
+
+    func upsertCompletionStyle(_ profile: CompletionStyleProfile) {
+        updateCompletionSettings { settings in
+            if let idx = settings.styles.firstIndex(where: { $0.id == profile.id }) {
+                settings.styles[idx] = profile
+            } else {
+                settings.styles.append(profile)
+            }
+        }
+    }
+
+    func deleteCompletionStyle(_ styleID: String) {
+        updateCompletionSettings { settings in
+            guard settings.styles.count > 1 else { return }
+            settings.styles.removeAll { $0.id == styleID }
+            if settings.activeStyleID == styleID, let first = settings.styles.first {
+                settings.activeStyleID = first.id
+            }
+        }
+    }
+
+    func resetCompletionStylesToDefaults() {
+        updateCompletionSettings { settings in
+            settings.styles = CompletionStyleProfile.builtInPresets
+            settings.activeStyleID = CompletionStyleProfile.builtInPresets[0].id
+            settings.triggerMode = .auto
+            settings.enableVaultMemorySearch = false
+            settings.debounceMilliseconds = 300
+            settings.pauseMilliseconds = 900
+            settings.maxPromptTokens = 2048
+            settings.maxOutputTokens = 0
+        }
+        Task { await inlineCompletionCache.clear() }
+        showToast("已恢复默认补全风格预设")
+    }
+
+    func requestInlineCompletion(
+        prefix: String,
+        suffix: String,
+        documentTitle: String?,
+        manualTrigger: Bool
+    ) async -> String? {
+        let style = completionSettings.activeStyle
+        let route = routerConfig.fastRoute
+        let useMemory = completionSettings.enableVaultMemorySearch && style.useVaultMemory
+
+        // 自动触发优先命中前台 LRU / 前缀延展缓存（0ms、0 Token）；手动 ⌥Tab 允许跳过缓存重新生成
+        if !manualTrigger,
+           let cached = await inlineCompletionCache.lookup(
+               prefix: prefix,
+               suffix: suffix,
+               styleID: style.id,
+               model: route.model,
+               memoryEnabled: useMemory
+           ) {
+            return cached
+        }
+
+        let provider = routerConfig.makeLLMProvider(for: route)
+
+        var recalled: [RawEntry] = []
+        if useMemory, let ingestion {
+            let querySeed = String(prefix.suffix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !querySeed.isEmpty {
+                let embedder = routerConfig.makeEmbeddingProvider()
+                let hits = (try? await ingestion.hybridSearch(
+                    query: querySeed,
+                    embeddingProvider: embedder,
+                    embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                    limit: 2
+                )) ?? []
+                recalled = hits.map(\.entry)
+            }
+        }
+
+        let engine = InlineCompletionEngine()
+        var effectiveStyle = style
+        effectiveStyle.useVaultMemory = useMemory
+        let req = InlineCompletionRequest(
+            prefixText: prefix,
+            suffixText: suffix,
+            documentTitle: documentTitle,
+            style: effectiveStyle,
+            policyStyleRules: policy.styleRules,
+            recalledEntries: recalled,
+            knownAnchorTitles: useMemory ? anchors.map(\.title) : [],
+            maxPromptTokens: completionSettings.maxPromptTokens,
+            maxOutputTokens: completionSettings.maxOutputTokens
+        )
+        do {
+            let suggestion = try await engine.complete(request: req, provider: provider, model: route.model)
+            guard !suggestion.isEmpty else {
+                if manualTrigger {
+                    showToast("当前模型未返回补全内容，可重试或切换模型")
+                }
+                return nil
+            }
+            await inlineCompletionCache.store(
+                completion: suggestion,
+                prefix: prefix,
+                suffix: suffix,
+                styleID: style.id,
+                model: route.model,
+                memoryEnabled: useMemory
+            )
+            return suggestion
+        } catch {
+            if manualTrigger {
+                showToast("补全请求失败：\(error.localizedDescription)")
+            }
+            return nil
+        }
     }
 
     /// Vault 中已使用过的全部标签（供 `#` 自动补全使用，按出现频次降序）
@@ -660,6 +926,51 @@ final class AppState {
 
             self.entries = try await ingestion.syncIndexFromRawStream()
             self.policy = try await policyStore.loadPolicy()
+            var loadedCompletion = (try? await policyStore.loadCompletionSettings()) ?? .default
+            // 一次性迁移：仅「记忆关联」风格默认带入历史随记，其余内置风格不再每次触发都检索并注入记忆（直接省 token 与延迟）
+            if !UserDefaults.standard.bool(forKey: "HarnessNotes.completionDefaults.v2") {
+                for idx in loadedCompletion.styles.indices where loadedCompletion.styles[idx].isBuiltIn {
+                    loadedCompletion.styles[idx].useVaultMemory = loadedCompletion.styles[idx].id == "memory_weave"
+                }
+                UserDefaults.standard.set(true, forKey: "HarnessNotes.completionDefaults.v2")
+                try? await policyStore.saveCompletionSettings(loadedCompletion)
+            }
+            // 一次性迁移：应用低延迟与省 Token 补全默认参数（防抖 300ms、最大输入 1024 tokens、最大输出 64 tokens）
+            if !UserDefaults.standard.bool(forKey: "HarnessNotes.completionTokenDelayOpt.v3") {
+                loadedCompletion.debounceMilliseconds = 300
+                loadedCompletion.maxPromptTokens = 1024
+                loadedCompletion.maxOutputTokens = 64
+                UserDefaults.standard.set(true, forKey: "HarnessNotes.completionTokenDelayOpt.v3")
+                try? await policyStore.saveCompletionSettings(loadedCompletion)
+            }
+            // 一次性迁移：升级内置补全风格为高认知增量 Prompt（保留用户自定义风格），默认切至「认知拓宽」
+            if !UserDefaults.standard.bool(forKey: "HarnessNotes.completionCognitivePrompt.v4") {
+                let customStyles = loadedCompletion.styles.filter { !$0.isBuiltIn }
+                loadedCompletion.styles = CompletionStyleProfile.builtInPresets + customStyles
+                if loadedCompletion.activeStyleID == "concise_continue" || !loadedCompletion.styles.contains(where: { $0.id == loadedCompletion.activeStyleID }) {
+                    loadedCompletion.activeStyleID = "cognitive_expand"
+                }
+                UserDefaults.standard.set(loadedCompletion.activeStyleID, forKey: "HarnessNotes.completionActiveStyleID")
+                UserDefaults.standard.set(true, forKey: "HarnessNotes.completionCognitivePrompt.v4")
+                try? await policyStore.saveCompletionSettings(loadedCompletion)
+            }
+            // 一次性迁移：移除 FIM 时代的 64/128 输出 Token 硬限制，默认切至 2048 输入 + 不限制输出（用户可在设置里自由填写）
+            if !UserDefaults.standard.bool(forKey: "HarnessNotes.completionChatNative.v5") {
+                if loadedCompletion.maxPromptTokens == 1024 {
+                    loadedCompletion.maxPromptTokens = 2048
+                }
+                if loadedCompletion.maxOutputTokens == 64 || loadedCompletion.maxOutputTokens == 128 {
+                    loadedCompletion.maxOutputTokens = 0
+                }
+                UserDefaults.standard.set(true, forKey: "HarnessNotes.completionChatNative.v5")
+                try? await policyStore.saveCompletionSettings(loadedCompletion)
+            }
+            // 当前选中的补全风格同时镜像到本机偏好，保证重启后绝不回退到默认
+            if let mirroredID = UserDefaults.standard.string(forKey: "HarnessNotes.completionActiveStyleID"),
+               loadedCompletion.styles.contains(where: { $0.id == mirroredID }) {
+                loadedCompletion.activeStyleID = mirroredID
+            }
+            self.completionSettings = loadedCompletion
             self.steeringHistory = try await policyStore.loadSteeringHistory()
             self.anchors = try await anchorStore.listAnchors()
             self.proposals = try await anchorStore.listProposals()
@@ -799,7 +1110,9 @@ final class AppState {
         let fileExists = FileManager.default.fileExists(atPath: vaultLayout.bookmarksFileURL.path)
         var snapshot = (try? await bookmarkStore.load()) ?? BookmarksSnapshot()
 
-        // 清理已失效的目标，并同步锚点最新标题
+        // 清理无效父分组/环路与已失效的目标
+        let originalSnapshot = snapshot
+        _ = BookmarkStore.sanitizeHierarchy(&snapshot)
         let validFolderIDs = Set(snapshot.folders.map(\.id))
         var cleaned: [BookmarkEntry] = []
         for var entry in snapshot.entries {
@@ -834,7 +1147,7 @@ final class AppState {
                 )
             }
             try? await bookmarkStore.save(snapshot)
-        } else if cleaned.count != (try? await bookmarkStore.load())?.entries.count {
+        } else if snapshot != originalSnapshot {
             try? await bookmarkStore.save(snapshot)
         }
 
@@ -1117,17 +1430,119 @@ final class AppState {
     }
 
     @discardableResult
-    func createBookmarkFolder(name: String) async -> BookmarkFolder? {
+    func createBookmarkFolder(name: String, parentID: UUID? = nil) async -> BookmarkFolder? {
         guard let bookmarkStore else { return nil }
         do {
-            let (folder, snapshot) = try await bookmarkStore.createFolder(name: name)
+            let (folder, snapshot) = try await bookmarkStore.createFolder(name: name, parentID: parentID)
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
-            showToast("已新建书签分组「\(folder.name)」")
+            if let parentID {
+                let parentName = bookmarkFolders.first { $0.id == parentID }?.name ?? "父分组"
+                showToast("已在「\(parentName)」下新建子分组「\(folder.name)」")
+            } else {
+                showToast("已新建书签分组「\(folder.name)」")
+            }
             return folder
         } catch {
             lastErrorMessage = "新建书签分组失败：\(error.localizedDescription)"
             return nil
+        }
+    }
+
+    func moveBookmarkFolder(id: UUID, toParentID parentID: UUID?) async {
+        guard let bookmarkStore else { return }
+        guard canMoveBookmarkFolder(id, toParent: parentID) else {
+            showToast("不能将分组拖入自身或其子分组内")
+            return
+        }
+        let folderName = bookmarkFolders.first { $0.id == id }?.name ?? "分组"
+        do {
+            let snapshot = try await bookmarkStore.moveFolder(id: id, toParentID: parentID)
+            bookmarkFolders = snapshot.folders
+            bookmarkEntries = snapshot.entries
+            let destLabel = parentID.map { folderPathLabel(for: $0) } ?? "书签栏顶层"
+            showToast("已将「\(folderName)」移至「\(destLabel)」")
+        } catch {
+            lastErrorMessage = "移动分组失败：\(error.localizedDescription)"
+        }
+    }
+
+    func reorderBookmarkFolder(id: UUID, beforeFolderID targetID: UUID) async {
+        guard let bookmarkStore, id != targetID else { return }
+        if let targetParent = bookmarkFolders.first(where: { $0.id == targetID })?.parentID,
+           !canMoveBookmarkFolder(id, toParent: targetParent) {
+            showToast("不能将分组移入自身或其子分组内")
+            return
+        }
+        do {
+            let snapshot = try await bookmarkStore.reorderFolder(id: id, beforeFolderID: targetID)
+            bookmarkFolders = snapshot.folders
+            bookmarkEntries = snapshot.entries
+        } catch {
+            lastErrorMessage = "调整分组顺序失败：\(error.localizedDescription)"
+        }
+    }
+
+    func reorderBookmarkEntry(id: UUID, beforeEntryID targetID: UUID) async {
+        guard let bookmarkStore, id != targetID else { return }
+        do {
+            let snapshot = try await bookmarkStore.reorderEntry(id: id, beforeEntryID: targetID)
+            bookmarkFolders = snapshot.folders
+            bookmarkEntries = snapshot.entries
+        } catch {
+            lastErrorMessage = "调整书签顺序失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 统一处理拖拽落入某个分组（或 `nil` = 书签栏顶层）
+    @discardableResult
+    func handleBookmarkDrop(payload raw: String, ontoFolderID targetFolderID: UUID?) -> Bool {
+        guard let item = BookmarkDragPayload(rawValue: raw) else { return false }
+        switch item {
+        case .entry(let entryID):
+            Task { await moveBookmarkEntry(entryID, toFolderID: targetFolderID) }
+            return true
+        case .folder(let folderID):
+            if folderID == targetFolderID { return false }
+            guard canMoveBookmarkFolder(folderID, toParent: targetFolderID) else {
+                showToast("不能将分组拖入自身或其子分组内")
+                return false
+            }
+            Task { await moveBookmarkFolder(id: folderID, toParentID: targetFolderID) }
+            return true
+        }
+    }
+
+    /// 统一处理拖拽到某个分组前的排序槽位
+    @discardableResult
+    func handleBookmarkDrop(payload raw: String, beforeFolderID targetID: UUID) -> Bool {
+        guard let item = BookmarkDragPayload(rawValue: raw) else { return false }
+        switch item {
+        case .folder(let folderID):
+            guard folderID != targetID else { return false }
+            Task { await reorderBookmarkFolder(id: folderID, beforeFolderID: targetID) }
+            return true
+        case .entry(let entryID):
+            let parentID = bookmarkFolders.first { $0.id == targetID }?.parentID
+            Task { await moveBookmarkEntry(entryID, toFolderID: parentID) }
+            return true
+        }
+    }
+
+    /// 统一处理拖拽到某条书签前的排序槽位
+    @discardableResult
+    func handleBookmarkDrop(payload raw: String, beforeEntryID targetID: UUID) -> Bool {
+        guard let item = BookmarkDragPayload(rawValue: raw) else { return false }
+        switch item {
+        case .entry(let entryID):
+            guard entryID != targetID else { return false }
+            Task { await reorderBookmarkEntry(id: entryID, beforeEntryID: targetID) }
+            return true
+        case .folder(let folderID):
+            let destFolderID = bookmarkEntries.first { $0.id == targetID }?.folderID
+            guard canMoveBookmarkFolder(folderID, toParent: destFolderID) else { return false }
+            Task { await moveBookmarkFolder(id: folderID, toParentID: destFolderID) }
+            return true
         }
     }
 
@@ -1183,7 +1598,7 @@ final class AppState {
             ? suggestedBookmarkTitleForCurrentTab
             : title.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let folderLabel = folderID.flatMap { fid in bookmarkFolders.first { $0.id == fid }?.name } ?? "书签栏顶层"
+        let folderLabel = folderID.map { folderPathLabel(for: $0) } ?? "书签栏顶层"
 
         switch activeTab?.kind {
         case .anchor(let id):
@@ -1233,20 +1648,22 @@ final class AppState {
             let snapshot = try await bookmarkStore.moveEntry(id: id, toFolderID: folderID)
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
-            let label = folderID.flatMap { fid in bookmarkFolders.first { $0.id == fid }?.name } ?? "书签栏顶层"
+            let label = folderID.map { folderPathLabel(for: $0) } ?? "书签栏顶层"
             showToast("已移动到「\(label)」")
         } catch {
             lastErrorMessage = "移动书签失败：\(error.localizedDescription)"
         }
     }
 
-    func renameBookmarkEntry(_ id: UUID, newTitle: String) async {
+    func renameBookmarkEntry(_ id: UUID, newTitle: String, silent: Bool = false) async {
         guard let bookmarkStore else { return }
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if bookmarkEntries.first(where: { $0.id == id })?.title == trimmed { return }
         do {
             let snapshot = try await bookmarkStore.renameEntry(id: id, newTitle: newTitle)
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
-            showToast("已更新书签名称")
+            if !silent { showToast("已更新书签名称") }
         } catch {
             lastErrorMessage = "重命名书签失败：\(error.localizedDescription)"
         }
@@ -1842,11 +2259,11 @@ final class AppState {
                 results.append(candidate)
             }
         }
-        // 3. 书签分组（整组拉入上下文对比）
-        for folder in bookmarkFolders {
-            let candidate = AIMentionTarget.bookmarkFolder(id: folder.id, name: folder.name)
+        // 3. 书签分组（含嵌套子分组，整组拉入上下文对比）
+        for item in flattenedBookmarkFolders() {
+            let candidate = AIMentionTarget.bookmarkFolder(id: item.folder.id, name: item.pathLabel)
             if !attachedMentions.contains(candidate),
-               (q.isEmpty || folder.name.lowercased().contains(q)) {
+               (q.isEmpty || item.pathLabel.lowercased().contains(q)) {
                 results.append(candidate)
             }
         }
@@ -2036,9 +2453,9 @@ final class AppState {
             case .anchor(let id, let title):
                 refContexts.append((title, anchorContents[id] ?? ""))
             case .bookmarkFolder(let fid, let name):
-                let folderEntries = bookmarkEntries.filter { $0.folderID == fid }
+                let folderEntries = bookmarksRecursively(inFolder: fid)
                 var combined: [String] = []
-                for entry in folderEntries.prefix(6) {
+                for entry in folderEntries.prefix(8) {
                     switch entry.target {
                     case .anchor(let aid):
                         let body = anchorContents[aid] ?? ""
@@ -2353,12 +2770,20 @@ final class AppState {
             guard !name.isEmpty else {
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "分组名称为空", output: "")
             }
-            _ = await createBookmarkFolder(name: name)
+            let parentName = call.string("parent")
+            let parentID: UUID?
+            if let parentName, !parentName.isEmpty {
+                parentID = bookmarkFolders.first(where: { $0.name.caseInsensitiveCompare(parentName) == .orderedSame })?.id
+            } else {
+                parentID = nil
+            }
+            _ = await createBookmarkFolder(name: name, parentID: parentID)
+            let location = parentName?.isEmpty == false ? "「\(parentName!)」下的子分组「\(name)」" : "书签分组「\(name)」"
             return AgentToolExecutionResult(
                 toolName: call.name,
                 ok: true,
-                summary: "已创建书签分组「\(name)」",
-                output: "书签栏已新增分组「\(name)」。"
+                summary: "已创建\(location)",
+                output: "书签栏已新增\(location)。"
             )
 
         case "bookmark_document":
@@ -2864,9 +3289,10 @@ final class AppState {
         for idx in tabs.indices where tabs[idx].kind == .anchor(anchorID) {
             tabs[idx].title = title
         }
-        if let entry = bookmarkEntries.first(where: { $0.target == .anchor(anchorID) }) {
+        if let entry = bookmarkEntries.first(where: { $0.target == .anchor(anchorID) }),
+           entry.title != title {
             Task {
-                await renameBookmarkEntry(entry.id, newTitle: title)
+                await renameBookmarkEntry(entry.id, newTitle: title, silent: true)
             }
         }
     }

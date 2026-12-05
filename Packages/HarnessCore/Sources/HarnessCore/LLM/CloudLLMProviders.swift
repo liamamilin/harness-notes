@@ -1,8 +1,102 @@
 import Foundation
 
+// MARK: - 0. DeepSeek API Key 自动解析器（绝不在日志或报错中输出密钥明文）
+
+public enum DeepSeekKeyResolver {
+    public static let defaultEnvFilePaths: [String] = {
+        var paths: [String] = []
+        let sourceFileURL = URL(fileURLWithPath: #filePath)
+        let repoRootURL = sourceFileURL
+            .deletingLastPathComponent() // LLM
+            .deletingLastPathComponent() // HarnessCore
+            .deletingLastPathComponent() // Sources
+            .deletingLastPathComponent() // HarnessCore
+            .deletingLastPathComponent() // Packages
+            .deletingLastPathComponent() // harness-notes
+        paths.append(repoRootURL.appendingPathComponent(".env").path)
+
+        let cwd = FileManager.default.currentDirectoryPath
+        if !cwd.isEmpty && cwd != "/" {
+            paths.append((cwd as NSString).appendingPathComponent(".env"))
+        }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        paths.append("\(home)/.harness-notes/.env")
+        paths.append("\(home)/.env")
+        return paths
+    }()
+
+    public static func resolve(explicitKey: String? = nil, customEnvFile: String? = nil) -> String {
+        if let explicit = explicitKey?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        let env = ProcessInfo.processInfo.environment
+        if let fromEnv = env["DEEPSEEK_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEnv.isEmpty {
+            return fromEnv
+        }
+
+        var candidates: [String] = []
+        if let custom = customEnvFile?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            candidates.append((custom as NSString).expandingTildeInPath)
+        }
+        if let envPath = env["DEEPSEEK_ENV_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envPath.isEmpty {
+            candidates.append((envPath as NSString).expandingTildeInPath)
+        }
+        candidates.append(contentsOf: defaultEnvFilePaths)
+
+        var seen: Set<String> = []
+        for path in candidates where seen.insert(path).inserted {
+            if let found = OpenCodeGoKeyResolver.readEnvValue(named: "DEEPSEEK_API_KEY", fromFile: path), !found.isEmpty {
+                return found
+            }
+        }
+        return ""
+    }
+
+    public static func resolveModel(default defaultModel: String = "deepseek-chat", customEnvFile: String? = nil) -> String {
+        let env = ProcessInfo.processInfo.environment
+        if let fromEnv = env["DEEPSEEK_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEnv.isEmpty {
+            return fromEnv
+        }
+        var candidates: [String] = []
+        if let custom = customEnvFile?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            candidates.append((custom as NSString).expandingTildeInPath)
+        }
+        if let envPath = env["DEEPSEEK_ENV_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envPath.isEmpty {
+            candidates.append((envPath as NSString).expandingTildeInPath)
+        }
+        candidates.append(contentsOf: defaultEnvFilePaths)
+
+        var seen: Set<String> = []
+        for path in candidates where seen.insert(path).inserted {
+            if let found = OpenCodeGoKeyResolver.readEnvValue(named: "DEEPSEEK_MODEL", fromFile: path), !found.isEmpty {
+                return found
+            }
+        }
+        return defaultModel
+    }
+
+    public static func keySourceDescription(keychainKey: String? = nil) -> String {
+        if let k = keychainKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
+            return "已保存至 macOS Keychain"
+        }
+        let env = ProcessInfo.processInfo.environment
+        if let fromEnv = env["DEEPSEEK_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEnv.isEmpty {
+            return "已读取环境变量 DEEPSEEK_API_KEY"
+        }
+        for path in defaultEnvFilePaths {
+            if let found = OpenCodeGoKeyResolver.readEnvValue(named: "DEEPSEEK_API_KEY", fromFile: path), !found.isEmpty {
+                let shortName = URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent
+                return "已自动读取 .env（\(shortName)）"
+            }
+        }
+        return "未配置密钥（请在项目根目录 .env 填入 DEEPSEEK_API_KEY）"
+    }
+}
+
 // MARK: - 1. OpenAI & OpenAI-Compatible Provider (OpenAI / DeepSeek / OpenRouter / Groq / vLLM)
 
-public struct OpenAICompatibleProvider: LLMProvider, EmbeddingProvider, Sendable {
+public struct OpenAICompatibleProvider: FIMCompletionProvider, EmbeddingProvider, Sendable {
     public let providerName: String
     public let baseURL: URL
     public let apiKey: String
@@ -18,6 +112,15 @@ public struct OpenAICompatibleProvider: LLMProvider, EmbeddingProvider, Sendable
         self.baseURL = URL(string: baseURLString) ?? URL(string: "https://api.openai.com/v1")!
         self.apiKey = apiKey
         self.modelName = embeddingModel
+    }
+
+    /// 推导专用 FIM / Completion 端点：DeepSeek 官方 FIM 位于 `https://api.deepseek.com/beta/completions`
+    public var fimCompletionsEndpoint: URL {
+        if let host = baseURL.host?.lowercased(), host.contains("deepseek.com") {
+            let scheme = baseURL.scheme ?? "https"
+            return URL(string: "\(scheme)://\(host)/beta/completions") ?? baseURL.appendingPathComponent("completions")
+        }
+        return baseURL.appendingPathComponent("completions")
     }
 
     public func checkHealth() async -> Bool {
@@ -56,10 +159,13 @@ public struct OpenAICompatibleProvider: LLMProvider, EmbeddingProvider, Sendable
     ) -> AsyncThrowingStream<String, Error> {
         let endpoint = baseURL.appendingPathComponent("chat/completions")
         let key = apiKey
+        let isDeepSeek = baseURL.host?.lowercased().contains("deepseek.com") == true
         let body = OpenAIChatRequest(
             model: options.model,
             messages: messages.map { OpenAIChatMessage(role: $0.role.rawValue, content: $0.content) },
             temperature: options.temperature,
+            maxTokens: options.maxTokens,
+            reasoningEffort: (isDeepSeek && options.disableThinking) ? "none" : nil,
             stream: true
         )
 
@@ -95,6 +201,70 @@ public struct OpenAICompatibleProvider: LLMProvider, EmbeddingProvider, Sendable
                               let delta = chunk.choices.first?.delta.content,
                               !delta.isEmpty else { continue }
                         continuation.yield(delta)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch let err as LLMProviderError {
+                    continuation.finish(throwing: err)
+                } catch {
+                    continuation.finish(throwing: LLMProviderError.connectionFailed(error.localizedDescription))
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// 原生专用 FIM / Completion 流式接口（DeepSeek 走 `/beta/completions`，零聊天提示词开销、非思考模式、低延迟）
+    public func streamFillInMiddle(
+        prefix: String,
+        suffix: String,
+        systemHint: String?,
+        options: LLMRequestOptions
+    ) -> AsyncThrowingStream<String, Error> {
+        let endpoint = fimCompletionsEndpoint
+        let key = apiKey
+        let body = OpenAIFIMCompletionRequest(
+            model: options.model,
+            prompt: prefix,
+            suffix: suffix.isEmpty ? nil : suffix,
+            temperature: options.temperature,
+            maxTokens: options.maxTokens,
+            stream: true
+        )
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard !key.isEmpty else {
+                        throw LLMProviderError.connectionFailed("未配置 \(providerName) API Key（请在项目根目录 .env 填入 DEEPSEEK_API_KEY）")
+                    }
+                    var req = URLRequest(url: endpoint)
+                    req.httpMethod = "POST"
+                    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try JSONEncoder().encode(body)
+                    req.timeoutInterval = 20
+
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                        var errBody = ""
+                        for try await line in bytes.lines { errBody.append(line) }
+                        throw LLMProviderError.httpError(statusCode: http.statusCode, body: errBody)
+                    }
+
+                    let decoder = JSONDecoder()
+                    for try await rawLine in bytes.lines {
+                        if Task.isCancelled { break }
+                        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard line.hasPrefix("data:") else { continue }
+                        let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        if payload == "[DONE]" { break }
+                        guard let data = payload.data(using: .utf8),
+                              let chunk = try? decoder.decode(OpenAICompletionStreamChunk.self, from: data),
+                              let text = chunk.choices.first?.text,
+                              !text.isEmpty else { continue }
+                        continuation.yield(text)
                     }
                     continuation.finish()
                 } catch is CancellationError {
@@ -372,7 +542,15 @@ private struct OpenAIChatRequest: Encodable {
     let model: String
     let messages: [OpenAIChatMessage]
     let temperature: Double
+    let maxTokens: Int?
+    let reasoningEffort: String?
     let stream: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case model, messages, temperature, stream
+        case maxTokens = "max_tokens"
+        case reasoningEffort = "reasoning_effort"
+    }
 }
 
 private struct OpenAIChatMessage: Encodable {
@@ -385,6 +563,27 @@ private struct OpenAIStreamChunk: Decodable {
     struct Choice: Decodable {
         let delta: Delta
         struct Delta: Decodable { let content: String? }
+    }
+}
+
+private struct OpenAIFIMCompletionRequest: Encodable {
+    let model: String
+    let prompt: String
+    let suffix: String?
+    let temperature: Double
+    let maxTokens: Int?
+    let stream: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case model, prompt, suffix, temperature, stream
+        case maxTokens = "max_tokens"
+    }
+}
+
+private struct OpenAICompletionStreamChunk: Decodable {
+    let choices: [Choice]
+    struct Choice: Decodable {
+        let text: String?
     }
 }
 

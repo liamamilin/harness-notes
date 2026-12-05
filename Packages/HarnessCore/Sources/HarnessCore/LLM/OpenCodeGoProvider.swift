@@ -253,17 +253,24 @@ public struct OpenCodeGoProvider: LLMProvider, Sendable {
                             if Task.isCancelled { break }
                             var emittedAny = false
                             do {
+                                let timeoutSeconds: TimeInterval = options.disableThinking ? 30 : 180
                                 try await providerCopy.streamSingleModel(
                                     model: candidate,
                                     messages: messages,
                                     temperature: options.temperature,
+                                    maxTokens: options.maxTokens,
+                                    timeoutInterval: timeoutSeconds,
                                     onDelta: { piece in
                                         emittedAny = true
                                         continuation.yield(piece)
                                     }
                                 )
-                                continuation.finish()
-                                return
+                                if emittedAny {
+                                    continuation.finish()
+                                    return
+                                }
+                                lastError = LLMProviderError.connectionFailed("[\(candidate)] 模型未输出可见正文（可能仅输出思考过程）")
+                                attempt = maxRetries + 1
                             } catch let httpErr as OpenCodeHTTPFailure {
                                 lastError = LLMProviderError.httpError(statusCode: httpErr.statusCode, body: "[\(candidate)] \(httpErr.message)")
                                 switch httpErr.kind {
@@ -349,6 +356,8 @@ public struct OpenCodeGoProvider: LLMProvider, Sendable {
         model: String,
         messages: [LLMMessage],
         temperature: Double,
+        maxTokens: Int?,
+        timeoutInterval: TimeInterval = 180,
         onDelta: @escaping (String) -> Void
     ) async throws {
         let endpoint = baseURL.appendingPathComponent("chat/completions")
@@ -356,12 +365,13 @@ public struct OpenCodeGoProvider: LLMProvider, Sendable {
             model: model,
             messages: messages.map { OpenCodeChatMessage(role: $0.role.rawValue, content: $0.content) },
             temperature: temperature,
+            maxTokens: maxTokens,
             stream: true
         )
 
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
-        req.timeoutInterval = 180
+        req.timeoutInterval = timeoutInterval
         applyHeaders(to: &req, includeJSONContentType: true)
         req.httpBody = try JSONEncoder().encode(payload)
 
@@ -480,7 +490,13 @@ private struct OpenCodeChatRequest: Encodable {
     let model: String
     let messages: [OpenCodeChatMessage]
     let temperature: Double
+    let maxTokens: Int?
     let stream: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case model, messages, temperature, stream
+        case maxTokens = "max_tokens"
+    }
 }
 
 private struct OpenCodeChatMessage: Encodable {

@@ -1,4 +1,5 @@
 import AppKit
+import HarnessCore
 import SwiftUI
 
 // MARK: - 编辑器交互模型
@@ -560,6 +561,7 @@ struct FloatingOutlineView: View {
 
 struct WritingAppearancePopover: View {
     @Bindable var appState: AppState
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -644,6 +646,84 @@ struct WritingAppearancePopover: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             .font(.system(size: 12))
+
+            Divider()
+
+            // 行内幽灵字补全快速控制
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("行内补全触发")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    Button("管理…") {
+                        appState.selectedSettingsTab = .completion
+                        openSettings()
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.accentColor)
+                }
+
+                // 自动 / 停顿 / 手动 三态快切
+                HStack(spacing: 4) {
+                    ForEach(CompletionTriggerMode.allCases) { mode in
+                        let selected = appState.completionSettings.triggerMode == mode
+                        Button {
+                            appState.selectCompletionTriggerMode(mode)
+                        } label: {
+                            Text(mode.shortLabel)
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? .primary : .secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    selected ? Color.primary.opacity(0.09) : Color.primary.opacity(0.03),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(mode.detailHint)
+                    }
+                }
+
+                Toggle("补全时启用记忆向量检索", isOn: Binding(
+                    get: { appState.completionSettings.enableVaultMemorySearch },
+                    set: { val in appState.updateCompletionSettings { $0.enableVaultMemorySearch = val } }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+                // 补全风格一键切换胶囊
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(appState.completionSettings.styles) { style in
+                            let active = style.id == appState.completionSettings.activeStyle.id
+                            Button(style.name) {
+                                appState.selectCompletionStyle(style.id)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? Color.accentColor : .secondary)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                active ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.045),
+                                in: Capsule()
+                            )
+                        }
+                    }
+                }
+
+                Text("停顿自动出现 · ⌥Tab 手动触发 · Tab 接受 · ⌘→ 逐句")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
 
             Divider()
 

@@ -494,3 +494,226 @@ public struct GardeningRunReport: Codable, Identifiable, Hashable, Sendable {
         self.completedAt = completedAt
     }
 }
+
+// MARK: - 9. 行内幽灵字补全风格配置（可管理、可自定义，落盘 policy/completion_styles.json）
+
+public struct CompletionStyleProfile: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public var name: String
+    public var summary: String
+    public var systemInstruction: String
+    public var maxCharacters: Int
+    public var temperature: Double
+    public var useVaultMemory: Bool
+    public var isBuiltIn: Bool
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        name: String,
+        summary: String,
+        systemInstruction: String,
+        maxCharacters: Int = 45,
+        temperature: Double = 0.25,
+        useVaultMemory: Bool = true,
+        isBuiltIn: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.systemInstruction = systemInstruction
+        self.maxCharacters = maxCharacters
+        self.temperature = temperature
+        self.useVaultMemory = useVaultMemory
+        self.isBuiltIn = isBuiltIn
+    }
+
+    public static let builtInPresets: [CompletionStyleProfile] = [
+        CompletionStyleProfile(
+            id: "cognitive_expand",
+            name: "认知拓宽",
+            summary: "顺着你的思路深挖一层：点破底层机制、精准抽象或反直觉推论，绝不补 etc./等等",
+            systemInstruction: "顺着用户正在写的观点往深一层推进：提炼其背后的底层机制、核心抽象或精准对比，给出让人眼前一亮的认知增量（1 句精炼直白的话即可）。严禁输出 etc.、等等、之类的、综上所述等敷衍或显而易见的废话收尾。",
+            maxCharacters: 75,
+            temperature: 0.55,
+            useVaultMemory: false,
+            isBuiltIn: true
+        ),
+        CompletionStyleProfile(
+            id: "concise_continue",
+            name: "锋利续句",
+            summary: "高信息密度补完当前句，把模糊直觉凝练成精准表达，拒绝平庸收尾",
+            systemInstruction: "顺着用户正在写的半句话，用高信息密度、更锋利精准的表达把它推向本质结论（最多 1 句）。必须带来新的区分度或因果机制，严禁补 etc.、等等、and so on 或毫无营养的客套收尾。",
+            maxCharacters: 55,
+            temperature: 0.45,
+            useVaultMemory: false,
+            isBuiltIn: true
+        ),
+        CompletionStyleProfile(
+            id: "structured_expand",
+            name: "结构展开",
+            summary: "顺着当前观点往下补充 1–2 个高含金量维度、判据或具体例证",
+            systemInstruction: "顺着用户当前思路往下展开 1 到 2 个高含金量的观察维度、判断标准或鲜活例证，保持 Markdown 结构整洁（若在列表里延续列表格式），简洁有力，拒绝空泛套话与 etc. 式省略。",
+            maxCharacters: 105,
+            temperature: 0.5,
+            useVaultMemory: false,
+            isBuiltIn: true
+        ),
+        CompletionStyleProfile(
+            id: "memory_weave",
+            name: "记忆关联",
+            summary: "结合历史随记与已有笔记，撞出跨主题连接或 [[笔记引用]]",
+            systemInstruction: "优先参考下方召回的历史随记与已有笔记标题，若与当前所写存在深层呼应或张力，自然地把过去的洞见、对照案例或 [[笔记标题]] 织入续写中；若无强相关内容，则直接向深一层推进当前观点。",
+            maxCharacters: 90,
+            temperature: 0.45,
+            useVaultMemory: true,
+            isBuiltIn: true
+        ),
+        CompletionStyleProfile(
+            id: "socratic_challenge",
+            name: "批判追问",
+            summary: "顺着当前论点补上一句尖锐反例、隐含前提或边界失效条件",
+            systemInstruction: "在用户写完一个判断后，顺畅衔接一句尖锐的反例、隐含前提或边界失效条件（例如“但一旦脱离……就不再成立”或“更深一层看，真正的分水岭在于……”），直接帮用户打破思维盲区。",
+            maxCharacters: 80,
+            temperature: 0.55,
+            useVaultMemory: false,
+            isBuiltIn: true
+        )
+    ]
+}
+
+/// 行内补全触发模式：自动（快速防抖）/ 停顿（明显停顿后触发）/ 手动（仅 ⌥Tab）
+public enum CompletionTriggerMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case pause
+    case manual
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动触发"
+        case .pause: return "停顿触发"
+        case .manual: return "仅手动触发"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .auto: return "自动"
+        case .pause: return "停顿"
+        case .manual: return "手动"
+        }
+    }
+
+    public var detailHint: String {
+        switch self {
+        case .auto: return "输入间隙快速防抖触发（默认 300ms），边写边续写"
+        case .pause: return "停止打字明显停顿后才触发（默认 900ms），减少打扰与消耗"
+        case .manual: return "关闭后台自动请求，仅按 ⌥Tab 时触发，零无效 Token 消耗"
+        }
+    }
+}
+
+public struct CompletionSettings: Codable, Equatable, Sendable {
+    /// 补全触发模式（自动 / 停顿 / 仅手动）
+    public var triggerMode: CompletionTriggerMode
+    /// 补全时是否启用 Vault 记忆向量检索（默认关闭以节省延迟与 Token）
+    public var enableVaultMemorySearch: Bool
+    /// 「自动触发」防抖时间（毫秒，推荐 250–350ms）
+    public var debounceMilliseconds: Int
+    /// 「停顿触发」停顿等待时间（毫秒，推荐 700–1200ms）
+    public var pauseMilliseconds: Int
+    /// 最大输入 Token 预算（用户自定义，范围 256...32768，默认 2048）
+    public var maxPromptTokens: Int
+    /// 最大输出 Token 上限（用户自定义；0 表示不限制，避免思考型对话模型被截断为空）
+    public var maxOutputTokens: Int
+    public var activeStyleID: String
+    public var styles: [CompletionStyleProfile]
+
+    /// 兼容旧开关语义：非手动模式即为自动类触发开启
+    public var isAutoEnabled: Bool {
+        get { triggerMode != .manual }
+        set {
+            if newValue {
+                if triggerMode == .manual { triggerMode = .auto }
+            } else {
+                triggerMode = .manual
+            }
+        }
+    }
+
+    /// 返回当前模式对应的自动触发延迟（毫秒）；手动模式返回 nil（绝不自动发请求）
+    public var effectiveAutoDelayMilliseconds: Int? {
+        switch triggerMode {
+        case .auto:
+            return min(1500, max(250, debounceMilliseconds))
+        case .pause:
+            return min(2500, max(500, pauseMilliseconds))
+        case .manual:
+            return nil
+        }
+    }
+
+    public init(
+        triggerMode: CompletionTriggerMode = .auto,
+        enableVaultMemorySearch: Bool = false,
+        debounceMilliseconds: Int = 300,
+        pauseMilliseconds: Int = 900,
+        maxPromptTokens: Int = 2048,
+        maxOutputTokens: Int = 0,
+        activeStyleID: String = "cognitive_expand",
+        styles: [CompletionStyleProfile] = CompletionStyleProfile.builtInPresets
+    ) {
+        self.triggerMode = triggerMode
+        self.enableVaultMemorySearch = enableVaultMemorySearch
+        self.debounceMilliseconds = debounceMilliseconds
+        self.pauseMilliseconds = pauseMilliseconds
+        self.maxPromptTokens = maxPromptTokens
+        self.maxOutputTokens = maxOutputTokens
+        self.activeStyleID = activeStyleID
+        self.styles = styles.isEmpty ? CompletionStyleProfile.builtInPresets : styles
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case triggerMode, isAutoEnabled, enableVaultMemorySearch, debounceMilliseconds, pauseMilliseconds, maxPromptTokens, maxOutputTokens, activeStyleID, styles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let mode = try c.decodeIfPresent(CompletionTriggerMode.self, forKey: .triggerMode) {
+            self.triggerMode = mode
+        } else {
+            let legacyAuto = try c.decodeIfPresent(Bool.self, forKey: .isAutoEnabled) ?? true
+            self.triggerMode = legacyAuto ? .auto : .manual
+        }
+        self.enableVaultMemorySearch = try c.decodeIfPresent(Bool.self, forKey: .enableVaultMemorySearch) ?? false
+        self.debounceMilliseconds = try c.decodeIfPresent(Int.self, forKey: .debounceMilliseconds) ?? 300
+        self.pauseMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pauseMilliseconds) ?? 900
+        self.maxPromptTokens = try c.decodeIfPresent(Int.self, forKey: .maxPromptTokens) ?? 2048
+        self.maxOutputTokens = try c.decodeIfPresent(Int.self, forKey: .maxOutputTokens) ?? 0
+        self.activeStyleID = try c.decodeIfPresent(String.self, forKey: .activeStyleID) ?? "cognitive_expand"
+        let decodedStyles = try c.decodeIfPresent([CompletionStyleProfile].self, forKey: .styles) ?? []
+        self.styles = decodedStyles.isEmpty ? CompletionStyleProfile.builtInPresets : decodedStyles
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(triggerMode, forKey: .triggerMode)
+        try c.encode(isAutoEnabled, forKey: .isAutoEnabled)
+        try c.encode(enableVaultMemorySearch, forKey: .enableVaultMemorySearch)
+        try c.encode(debounceMilliseconds, forKey: .debounceMilliseconds)
+        try c.encode(pauseMilliseconds, forKey: .pauseMilliseconds)
+        try c.encode(maxPromptTokens, forKey: .maxPromptTokens)
+        try c.encode(maxOutputTokens, forKey: .maxOutputTokens)
+        try c.encode(activeStyleID, forKey: .activeStyleID)
+        try c.encode(styles, forKey: .styles)
+    }
+
+    public static let `default` = CompletionSettings()
+
+    public var activeStyle: CompletionStyleProfile {
+        styles.first(where: { $0.id == activeStyleID })
+            ?? styles.first
+            ?? CompletionStyleProfile.builtInPresets[0]
+    }
+}

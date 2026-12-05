@@ -71,6 +71,31 @@ public actor PolicyStore {
         return result.sorted { $0.createdAt > $1.createdAt }
     }
 
+    // MARK: - 行内补全风格配置持久化（policy/completion_styles.json）
+
+    public func loadCompletionSettings() throws -> CompletionSettings {
+        let url = layout.completionSettingsFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            let defaults = CompletionSettings.default
+            try? saveCompletionSettings(defaults)
+            return defaults
+        }
+        let data = try Data(contentsOf: url)
+        var decoded = try decoder.decode(CompletionSettings.self, from: data)
+        if decoded.styles.isEmpty {
+            decoded.styles = CompletionStyleProfile.builtInPresets
+        }
+        return decoded
+    }
+
+    public func saveCompletionSettings(_ settings: CompletionSettings) throws {
+        try layout.ensureDirectoriesExist()
+        let prettyEncoder = JSONEncoder()
+        prettyEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try prettyEncoder.encode(settings)
+        try data.write(to: layout.completionSettingsFileURL, options: .atomic)
+    }
+
     // MARK: - 轻量、透明的 YAML 序列化/解析（零第三方依赖）
 
     public static func serializeYAML(_ policy: UserPolicy) -> String {

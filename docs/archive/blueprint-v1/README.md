@@ -1,3 +1,7 @@
+> [!WARNING]
+> **已归档历史蓝图（2026-12-05）**：本目录原为 `HarnessNotes_Blueprint/`（v1.0 立项阶段设计草案），其中部分技术选型与路线图已过时或与实装代码存在冲突。
+> 请以权威文档为准：项目入口 [README.md](../../../README.md)、架构规范 [02_ARCHITECTURE_AND_DATA.md](../../02_ARCHITECTURE_AND_DATA.md)、完整归档映射见 [ARCHIVE_INDEX.md](../ARCHIVE_INDEX.md)。
+
 # HarnessNotes — 阶段设计蓝图 (v1.0)
 
 > **核心范式转移**：从 `笔记软件 + LLM`（命令式整理）转向 `LLM + Harness + 笔记底层`（声明式管理）。

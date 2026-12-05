@@ -270,11 +270,11 @@ struct AISidePanelView: View {
                             }
                             if !appState.bookmarkFolders.isEmpty {
                                 Section("整个书签分组") {
-                                    ForEach(appState.bookmarkFolders) { folder in
+                                    ForEach(appState.flattenedBookmarkFolders()) { item in
                                         Button {
-                                            appState.addMention(.bookmarkFolder(id: folder.id, name: folder.name))
+                                            appState.addMention(.bookmarkFolder(id: item.folder.id, name: item.pathLabel))
                                         } label: {
-                                            Label(folder.name, systemImage: "folder")
+                                            Label(item.indentedLabel, systemImage: "folder")
                                         }
                                     }
                                 }

@@ -19,10 +19,20 @@ public struct LLMMessage: Codable, Hashable, Sendable {
 public struct LLMRequestOptions: Sendable {
     public var model: String
     public var temperature: Double
+    public var maxTokens: Int?
+    /// 显式关闭推理/思考模式（如 DeepSeek `reasoning_effort: "none"`），用于低延迟行内补全
+    public var disableThinking: Bool
 
-    public init(model: String, temperature: Double = 0.3) {
+    public init(
+        model: String,
+        temperature: Double = 0.3,
+        maxTokens: Int? = nil,
+        disableThinking: Bool = false
+    ) {
         self.model = model
         self.temperature = temperature
+        self.maxTokens = maxTokens
+        self.disableThinking = disableThinking
     }
 }
 
@@ -68,6 +78,16 @@ public protocol LLMProvider: Sendable {
     func checkHealth() async -> Bool
     func streamChat(
         messages: [LLMMessage],
+        options: LLMRequestOptions
+    ) -> AsyncThrowingStream<String, Error>
+}
+
+/// 支持原生 Fill-in-the-Middle（补全专用接口，无多余聊天提示词开销）的 Provider 协议
+public protocol FIMCompletionProvider: LLMProvider {
+    func streamFillInMiddle(
+        prefix: String,
+        suffix: String,
+        systemHint: String?,
         options: LLMRequestOptions
     ) -> AsyncThrowingStream<String, Error>
 }

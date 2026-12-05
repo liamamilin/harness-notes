@@ -7,15 +7,18 @@ import SwiftUI
 /// - 第 2 层（28pt）：纯粹的书签栏（原始流 + 书签分组菜单 + 顶层置顶书签 + Chrome 式 ☆ 收藏弹窗 + 所有书签管理）
 struct RootShellView: View {
     @Bindable var appState: AppState
+    @Environment(\.openSettings) private var openSettings
 
     @State private var renamingAnchorID: UUID?
     @State private var renameDraft: String = ""
     @State private var deletingAnchorID: UUID?
 
     @State private var creatingFolderDialog: Bool = false
+    @State private var creatingFolderParentID: UUID? = nil
     @State private var newFolderDraft: String = ""
     @State private var renamingFolder: BookmarkFolder?
     @State private var renameFolderDraft: String = ""
+    @State private var isTopLevelBarDropTargeted: Bool = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -74,17 +77,29 @@ struct RootShellView: View {
         .animation(.easeOut(duration: 0.16), value: appState.showCommandPalette)
         .animation(.easeOut(duration: 0.2), value: appState.toastMessage)
         .background(HarnessTheme.toolbarBackground)
-        // 新建书签分组弹窗
-        .alert("新建书签分组", isPresented: $creatingFolderDialog) {
+        // 新建书签分组 / 子分组弹窗
+        .alert(
+            creatingFolderParentID == nil ? "新建书签分组" : "新建子分组",
+            isPresented: $creatingFolderDialog
+        ) {
             TextField("如：项目 / 大模型 / 阅读", text: $newFolderDraft)
-            Button("取消", role: .cancel) { newFolderDraft = "" }
+            Button("取消", role: .cancel) {
+                newFolderDraft = ""
+                creatingFolderParentID = nil
+            }
             Button("创建") {
                 let name = newFolderDraft
+                let parentID = creatingFolderParentID
                 newFolderDraft = ""
-                Task { _ = await appState.createBookmarkFolder(name: name) }
+                creatingFolderParentID = nil
+                Task { _ = await appState.createBookmarkFolder(name: name, parentID: parentID) }
             }
         } message: {
-            Text("书签分组只用于收纳常用笔记快捷入口，不会改变底层文件存储结构。")
+            if let parentID = creatingFolderParentID {
+                Text("将在「\(appState.folderPathLabel(for: parentID))」下创建子分组，不会改变底层文件存储结构。")
+            } else {
+                Text("书签分组支持多级嵌套与拖拽排序，仅用于组织快捷入口，不会改变底层文件存储结构。")
+            }
         }
         // 重命名书签分组弹窗
         .alert("重命名书签分组", isPresented: Binding(
@@ -350,29 +365,72 @@ struct RootShellView: View {
             Divider().frame(height: 12).opacity(0.4)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    // 1. 书签分组（对应 Chrome 书签栏里的文件夹下拉菜单）
-                    ForEach(appState.bookmarkFolders) { folder in
-                        bookmarkFolderMenu(folder)
+                HStack(spacing: 2) {
+                    // 1. 顶层书签分组（支持嵌套级联子菜单 + 拖拽排序 + 拖入嵌套）
+                    ForEach(appState.topLevelBookmarkFolders) { folder in
+                        BookmarkFolderBarItem(
+                            appState: appState,
+                            folder: folder,
+                            onCreateSubfolder: { parentID in
+                                creatingFolderParentID = parentID
+                                newFolderDraft = ""
+                                creatingFolderDialog = true
+                            },
+                            onRenameFolder: { target in
+                                renamingFolder = target
+                                renameFolderDraft = target.name
+                            }
+                        )
                     }
 
-                    // 2. 直接置顶在书签栏顶层的单个书签
+                    // 2. 直接置顶在书签栏顶层的单个书签（支持拖拽排序与拖入分组）
                     ForEach(appState.topLevelBookmarks) { entry in
                         BookmarkEntryButton(
                             entry: entry,
                             pendingCount: pendingCountForEntry(entry),
-                            isSelected: isEntryActive(entry)
-                        ) {
-                            appState.openBookmarkEntry(entry)
-                        }
+                            isSelected: isEntryActive(entry),
+                            onSelect: { appState.openBookmarkEntry(entry) },
+                            onDropPayload: { payload in
+                                appState.handleBookmarkDrop(payload: payload, beforeEntryID: entry.id)
+                            }
+                        )
                         .contextMenu {
                             bookmarkEntryContextMenu(entry)
                         }
                     }
+
+                    // 3. 尾部拖拽区：拖入任意书签或子分组即可置顶到书签栏顶层
+                    ZStack(alignment: .leading) {
+                        Color.clear
+                            .frame(width: 44, height: 22)
+                        if isTopLevelBarDropTargeted {
+                            Text("松手置顶")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1)
+                                )
+                        }
+                    }
+                    .fixedSize()
+                    .dropDestination(for: String.self) { items, _ in
+                        guard let payload = items.first else { return false }
+                        return appState.handleBookmarkDrop(payload: payload, ontoFolderID: nil)
+                    } isTargeted: { targeted in
+                        isTopLevelBarDropTargeted = targeted
+                    }
                 }
+                .frame(height: 22)
             }
+            .frame(height: 22)
             .contextMenu {
                 Button("新建书签分组…") {
+                    creatingFolderParentID = nil
+                    newFolderDraft = ""
                     creatingFolderDialog = true
                 }
                 Button("打开书签管理器") {
@@ -413,6 +471,8 @@ struct RootShellView: View {
             // 最右侧：「所有书签 ▾」（对应 Chrome 最右侧「所有书签」）
             Menu {
                 Button("新建书签分组…") {
+                    creatingFolderParentID = nil
+                    newFolderDraft = ""
                     creatingFolderDialog = true
                 }
                 Button("书签管理器…") {
@@ -479,84 +539,8 @@ struct RootShellView: View {
             .menuStyle(.borderlessButton)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 5)
+        .frame(height: 32)
         .background(HarnessTheme.toolbarBackground)
-    }
-
-    private func bookmarkFolderMenu(_ folder: BookmarkFolder) -> some View {
-        let items = appState.bookmarks(inFolder: folder.id)
-        let pending = appState.pendingHunkCount(inFolder: folder.id)
-
-        return Menu {
-            if items.isEmpty {
-                Text("分组为空 — 打开任意笔记后按 ⌘D 可收藏至此")
-            } else {
-                ForEach(items) { entry in
-                    let pCount = pendingCountForEntry(entry)
-                    Button {
-                        appState.openBookmarkEntry(entry)
-                    } label: {
-                        let label = pCount > 0 ? "\(entry.title)（\(pCount) 待审）" : entry.title
-                        Label(label, systemImage: entry.target.iconName)
-                    }
-                }
-            }
-            Divider()
-            if appState.canBookmarkCurrentTab {
-                Button("将当前页收藏到「\(folder.name)」") {
-                    Task {
-                        await appState.bookmarkCurrentPage(
-                            title: appState.suggestedBookmarkTitleForCurrentTab,
-                            folderID: folder.id
-                        )
-                    }
-                }
-            }
-            Button("重命名分组…") {
-                renamingFolder = folder
-                renameFolderDraft = folder.name
-            }
-            Button("管理所有书签…") {
-                appState.openBookmarksManagerTab()
-            }
-            Button("删除分组（保留书签到顶层）", role: .destructive) {
-                Task { await appState.deleteBookmarkFolder(id: folder.id, keepEntriesAtTopLevel: true) }
-            }
-        } label: {
-            HStack(spacing: 4.5) {
-                Image(systemName: "folder")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                Text(folder.name)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if pending > 0 {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 5.5, height: 5.5)
-                }
-            }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-        }
-        .menuStyle(.borderlessButton)
-        .contextMenu {
-            Button("重命名分组…") {
-                renamingFolder = folder
-                renameFolderDraft = folder.name
-            }
-            Button("左移") {
-                Task { await appState.reorderBookmarkFolder(id: folder.id, offset: -1) }
-            }
-            Button("右移") {
-                Task { await appState.reorderBookmarkFolder(id: folder.id, offset: 1) }
-            }
-            Divider()
-            Button("删除分组", role: .destructive) {
-                Task { await appState.deleteBookmarkFolder(id: folder.id, keepEntriesAtTopLevel: true) }
-            }
-        }
     }
 
     @ViewBuilder
@@ -569,9 +553,9 @@ struct RootShellView: View {
                 Task { await appState.moveBookmarkEntry(entry.id, toFolderID: nil) }
             }
             Divider()
-            ForEach(appState.bookmarkFolders) { folder in
-                Button(folder.name) {
-                    Task { await appState.moveBookmarkEntry(entry.id, toFolderID: folder.id) }
+            ForEach(appState.flattenedBookmarkFolders()) { item in
+                Button(item.indentedLabel) {
+                    Task { await appState.moveBookmarkEntry(entry.id, toFolderID: item.folder.id) }
                 }
             }
         }
@@ -680,7 +664,9 @@ struct RootShellView: View {
                 Task { await appState.rebuildCompiledKnowledgeNow() }
             }
             Button("模型与搜索设置 (⌘,)…") {
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                appState.selectedSettingsTab = .models
+                openSettings()
+                NSApp.activate(ignoringOtherApps: true)
             }
             Button("补全语义索引") {
                 Task { await appState.backfillEmbeddingsSilently(showCompletionToast: true) }
@@ -833,16 +819,289 @@ private struct BrowserTabItem: View {
     }
 }
 
+/// 书签栏文件夹项：
+/// - 点击：弹出原生 NSMenu 多级级联子菜单（与 Chrome 一致，且不会吞掉拖拽手势）
+/// - 拖动：拖拽整个文件夹重排 / 嵌套到别的文件夹
+/// - 松手：接收书签或其他文件夹，放入此文件夹
+private struct BookmarkFolderBarItem: View {
+    @Bindable var appState: AppState
+    let folder: BookmarkFolder
+    let onCreateSubfolder: (UUID) -> Void
+    let onRenameFolder: (BookmarkFolder) -> Void
+
+    @State private var isDropTargeted = false
+    @State private var isInsertBeforeTargeted = false
+
+    private var pendingCount: Int {
+        appState.pendingHunkCount(inFolder: folder.id)
+    }
+
+    private var hasSubfolders: Bool {
+        !appState.childBookmarkFolders(of: folder.id).isEmpty
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // 左侧细条拖拽排序槽：拖动其他分组到此可水平重排顺序
+            ZStack {
+                Color.clear
+                if isInsertBeforeTargeted {
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: 2.5, height: 16)
+                }
+            }
+            .frame(width: 8, height: 22)
+            .contentShape(Rectangle())
+            .dropDestination(for: String.self) { items, _ in
+                guard let payload = items.first else { return false }
+                return appState.handleBookmarkDrop(payload: payload, beforeFolderID: folder.id)
+            } isTargeted: { targeted in
+                isInsertBeforeTargeted = targeted
+            }
+
+            HStack(spacing: 4.5) {
+                Image(systemName: isDropTargeted ? "folder.fill.badge.plus" : (hasSubfolders ? "folder.fill" : "folder"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(isDropTargeted ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                Text(folder.name)
+                    .font(.system(size: 11.5, weight: isDropTargeted ? .medium : .regular))
+                    .foregroundStyle(isDropTargeted ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                if pendingCount > 0 {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 5.5, height: 5.5)
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                isDropTargeted ? Color.accentColor.opacity(0.16) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.7) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                BookmarkNSMenuPresenter.present(
+                    appState: appState,
+                    folder: folder,
+                    onCreateSubfolder: onCreateSubfolder,
+                    onRenameFolder: onRenameFolder
+                )
+            }
+            .draggable(BookmarkDragPayload.folder(folder.id).rawValue) {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.accentColor)
+                    Text(folder.name)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .dropDestination(for: String.self) { items, _ in
+                guard let payload = items.first else { return false }
+                return appState.handleBookmarkDrop(payload: payload, ontoFolderID: folder.id)
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
+            .contextMenu {
+                Button("在此新建子分组…") {
+                    onCreateSubfolder(folder.id)
+                }
+                Button("重命名分组…") {
+                    onRenameFolder(folder)
+                }
+                let moveTargets = appState.flattenedBookmarkFolders(excluding: folder.id)
+                if !moveTargets.isEmpty {
+                    Menu("移动到分组内") {
+                        ForEach(moveTargets) { item in
+                            Button(item.indentedLabel) {
+                                Task { await appState.moveBookmarkFolder(id: folder.id, toParentID: item.folder.id) }
+                            }
+                        }
+                    }
+                }
+                Button("左移") {
+                    Task { await appState.reorderBookmarkFolder(id: folder.id, offset: -1) }
+                }
+                Button("右移") {
+                    Task { await appState.reorderBookmarkFolder(id: folder.id, offset: 1) }
+                }
+                Divider()
+                Button("打开书签管理器") {
+                    appState.openBookmarksManagerTab()
+                }
+                Button("删除分组（保留内容）", role: .destructive) {
+                    Task { await appState.deleteBookmarkFolder(id: folder.id, keepEntriesAtTopLevel: true) }
+                }
+            }
+        }
+        .fixedSize()
+    }
+}
+
+/// 以原生 NSMenu 弹出多级级联书签菜单（任意层级嵌套子文件夹）
+@MainActor
+private enum BookmarkNSMenuPresenter {
+    private final class ActionItem: NSMenuItem {
+        private var handler: (() -> Void)?
+
+        convenience init(title: String, symbol: String? = nil, handler: @escaping () -> Void) {
+            self.init(title: title, action: #selector(fire), keyEquivalent: "")
+            self.handler = handler
+            self.target = self
+            if let symbol {
+                self.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            }
+        }
+
+        @objc private func fire() {
+            handler?()
+        }
+    }
+
+    static func present(
+        appState: AppState,
+        folder: BookmarkFolder,
+        onCreateSubfolder: @escaping (UUID) -> Void,
+        onRenameFolder: @escaping (BookmarkFolder) -> Void
+    ) {
+        let menu = buildMenu(
+            appState: appState,
+            folder: folder,
+            depth: 0,
+            onCreateSubfolder: onCreateSubfolder,
+            onRenameFolder: onRenameFolder
+        )
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    private static func buildMenu(
+        appState: AppState,
+        folder: BookmarkFolder,
+        depth: Int,
+        onCreateSubfolder: @escaping (UUID) -> Void,
+        onRenameFolder: @escaping (BookmarkFolder) -> Void
+    ) -> NSMenu {
+        let menu = NSMenu(title: folder.name)
+        menu.autoenablesItems = false
+
+        let subfolders = appState.childBookmarkFolders(of: folder.id)
+        let entries = appState.bookmarks(inFolder: folder.id)
+
+        if subfolders.isEmpty && entries.isEmpty {
+            let empty = NSMenuItem(title: "分组为空 — 按 ⌘D 收藏笔记，或拖拽到书签栏分组上", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        }
+
+        if depth < 8 {
+            for sub in subfolders {
+                let count = appState.bookmarksRecursively(inFolder: sub.id).count
+                let pending = appState.pendingHunkCount(inFolder: sub.id)
+                let suffix = pending > 0 ? "（\(pending) 待审）" : (count > 0 ? "（\(count)）" : "")
+                let item = NSMenuItem(title: sub.name + suffix, action: nil, keyEquivalent: "")
+                item.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+                item.submenu = buildMenu(
+                    appState: appState,
+                    folder: sub,
+                    depth: depth + 1,
+                    onCreateSubfolder: onCreateSubfolder,
+                    onRenameFolder: onRenameFolder
+                )
+                menu.addItem(item)
+            }
+        }
+
+        if !subfolders.isEmpty && !entries.isEmpty {
+            menu.addItem(.separator())
+        }
+
+        for entry in entries {
+            var pending = 0
+            if case .anchor(let id) = entry.target {
+                pending = appState.pendingHunkCount(forAnchor: id)
+            }
+            let title = pending > 0 ? "\(entry.title)（\(pending) 待审）" : entry.title
+            let symbol: String
+            switch entry.target {
+            case .anchor: symbol = "lock.doc"
+            case .dynamicView: symbol = "sparkles"
+            }
+            menu.addItem(ActionItem(title: title, symbol: symbol) {
+                appState.openBookmarkEntry(entry)
+            })
+        }
+
+        menu.addItem(.separator())
+
+        if appState.canBookmarkCurrentTab {
+            menu.addItem(ActionItem(title: "将当前页收藏到「\(folder.name)」", symbol: "star") {
+                Task {
+                    await appState.bookmarkCurrentPage(
+                        title: appState.suggestedBookmarkTitleForCurrentTab,
+                        folderID: folder.id
+                    )
+                }
+            })
+        }
+        menu.addItem(ActionItem(title: "在此新建子分组…", symbol: "folder.badge.plus") {
+            onCreateSubfolder(folder.id)
+        })
+        menu.addItem(ActionItem(title: "重命名分组…", symbol: "pencil") {
+            onRenameFolder(folder)
+        })
+        if folder.parentID != nil {
+            menu.addItem(ActionItem(title: "移至书签栏顶层", symbol: "arrow.up.to.line") {
+                Task { await appState.moveBookmarkFolder(id: folder.id, toParentID: nil) }
+            })
+        }
+        menu.addItem(ActionItem(title: "管理所有书签…", symbol: "books.vertical") {
+            appState.openBookmarksManagerTab()
+        })
+        menu.addItem(ActionItem(
+            title: folder.parentID == nil ? "删除分组（保留内容到顶层）" : "删除子分组（保留内容到上级）",
+            symbol: "trash"
+        ) {
+            Task { await appState.deleteBookmarkFolder(id: folder.id, keepEntriesAtTopLevel: true) }
+        })
+
+        return menu
+    }
+}
+
 private struct BookmarkEntryButton: View {
     let entry: BookmarkEntry
     let pendingCount: Int
     let isSelected: Bool
-    let action: () -> Void
+    let onSelect: () -> Void
+    let onDropPayload: (String) -> Bool
 
     @State private var hovering = false
+    @State private var isDropTargeted = false
 
     var body: some View {
-        Button(action: action) {
+        HStack(spacing: 0) {
+            ZStack {
+                Color.clear
+                if isDropTargeted {
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: 2.5, height: 16)
+                }
+            }
+            .frame(width: 6, height: 22)
+
             HStack(spacing: 4.5) {
                 Image(systemName: entry.target.iconName)
                     .font(.system(size: 10))
@@ -866,8 +1125,28 @@ private struct BookmarkEntryButton: View {
                     : (hovering ? Color.primary.opacity(0.045) : Color.clear),
                 in: RoundedRectangle(cornerRadius: 5, style: .continuous)
             )
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+            .onHover { hovering = $0 }
+            .draggable(BookmarkDragPayload.entry(entry.id).rawValue) {
+                HStack(spacing: 5) {
+                    Image(systemName: entry.target.iconName)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.accentColor)
+                    Text(entry.title)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .fixedSize()
+        .dropDestination(for: String.self) { items, _ in
+            guard let payload = items.first else { return false }
+            return onDropPayload(payload)
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
     }
 }

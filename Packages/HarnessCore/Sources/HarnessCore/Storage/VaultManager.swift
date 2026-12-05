@@ -82,6 +82,10 @@ public struct VaultLayout: Sendable, Equatable {
         policyDirectoryURL.appendingPathComponent("bookmarks.json", isDirectory: false)
     }
 
+    public var completionSettingsFileURL: URL {
+        policyDirectoryURL.appendingPathComponent("completion_styles.json", isDirectory: false)
+    }
+
     public var anchorsManifestURL: URL {
         anchorsDirectoryURL.appendingPathComponent(".anchors.json", isDirectory: false)
     }

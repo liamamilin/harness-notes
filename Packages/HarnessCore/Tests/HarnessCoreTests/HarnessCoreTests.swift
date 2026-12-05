@@ -632,10 +632,250 @@ func agentHarnessMultiStepToolLoop() async throws {
     #expect(!result.finalAnswer.contains("<tool_call>"))
 }
 
+@Test("InlineCompletionEngine 幽灵字清洗、前文去重、逐句切分与补全风格持久化")
+func inlineCompletionEngineAndStylePersistence() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
 
+    // 1. PolicyStore 补全风格加载与自定义保存
+    let policyStore = try PolicyStore(layout: layout)
+    var settings = try await policyStore.loadCompletionSettings()
+    #expect(settings.styles.count == 5)
+    #expect(settings.activeStyle.id == "cognitive_expand")
 
+    let custom = CompletionStyleProfile(
+        id: "tech_blog",
+        name: "技术博客",
+        summary: "短句+类比",
+        systemInstruction: "用工程类比续写一句",
+        maxCharacters: 50,
+        temperature: 0.3,
+        useVaultMemory: true
+    )
+    settings.styles.append(custom)
+    settings.activeStyleID = custom.id
+    try await policyStore.saveCompletionSettings(settings)
 
+    let reloaded = try await policyStore.loadCompletionSettings()
+    #expect(reloaded.activeStyle.id == "tech_blog")
+    #expect(reloaded.styles.count == 6)
 
+    // 2. 前文重叠剥离与引号/引导词清洗
+    let sanitized = InlineCompletionEngine.sanitizeCompletion(
+        "续写：「每天坚持 15 分钟跟读效果最好，而且能快速培养语感。」",
+        prefix: "语言学习的关键是每天坚持 15 分钟",
+        maxChars: 40
+    )
+    #expect(sanitized == "跟读效果最好，而且能快速培养语感。")
 
+    // 3. ⌘→ 逐句接受切分
+    let step1 = InlineCompletionEngine.nextClauseChunk(in: "跟读效果最好，而且能快速培养语感。")
+    #expect(step1.accepted == "跟读效果最好，")
+    #expect(step1.remaining == "而且能快速培养语感。")
 
+    let step2 = InlineCompletionEngine.nextClauseChunk(in: step1.remaining)
+    #expect(step2.accepted == "而且能快速培养语感。")
+    #expect(step2.remaining.isEmpty)
+
+    // 4. 完整流式补全调用
+    let mock = MockLLMProvider(responseChunks: ["，并且把核心概念记成 [[Studying Language]]。"])
+    let engine = InlineCompletionEngine()
+    let out = try await engine.complete(
+        request: InlineCompletionRequest(
+            prefixText: "每天坚持跟读",
+            style: custom,
+            knownAnchorTitles: ["Studying Language"]
+        ),
+        provider: mock,
+        model: "mock"
+    )
+    #expect(out == "，并且把核心概念记成 [[Studying Language]]。")
+}
+
+@Test("InlineCompletionEngine 中英文语言识别与英文补全提示词")
+func inlineCompletionLanguageDetectionAndEnglishPrompt() async throws {
+    #expect(InlineCompletionEngine.detectLanguage(of: "Predicates are not equal to verbs, It contain verbs, adress, time") == .english)
+    #expect(InlineCompletionEngine.detectLanguage(of: "语言学习的关键是每天坚持跟读") == .chinese)
+    // 中文文档里光标位于英文句尾 -> 按英文续写
+    #expect(InlineCompletionEngine.detectLanguage(of: "## 笔记\n\nA sentence is a group of words that expresses a complete thought and always") == .english)
+
+    final class CapturingProvider: LLMProvider, @unchecked Sendable {
+        let providerName = "Capture"
+        nonisolated(unsafe) var lastSystem = ""
+        func listModels() async throws -> [LLMModelInfo] { [] }
+        func checkHealth() async -> Bool { true }
+        func streamChat(messages: [LLMMessage], options: LLMRequestOptions) -> AsyncThrowingStream<String, Error> {
+            lastSystem = messages.first?.content ?? ""
+            return AsyncThrowingStream { c in
+                c.yield(", place and so on.")
+                c.finish()
+            }
+        }
+    }
+    let provider = CapturingProvider()
+    let out = try await InlineCompletionEngine().complete(
+        request: InlineCompletionRequest(
+            prefixText: "Predicates are not equal to verbs, It contain verbs, adress, time",
+            style: CompletionStyleProfile.builtInPresets[0]
+        ),
+        provider: provider,
+        model: "mock"
+    )
+    #expect(out == ", place and so on.")
+    #expect(provider.lastSystem.contains("match the language before <CURSOR>"))
+    #expect(!provider.lastSystem.contains("规则"))
+}
+
+@Test("InlineCompletionCache 前缀延展命中、FIM 专用接口分发、词中判断与记忆开关默认关闭")
+func inlineCompletionCacheFIMAndMemorySwitch() async throws {
+    // 1. 记忆向量检索开关默认关闭且向后兼容旧版 JSON
+    #expect(CompletionSettings.default.enableVaultMemorySearch == false)
+    let legacyJSON = #"{"isAutoEnabled":true,"debounceMilliseconds":700,"activeStyleID":"concise_continue","styles":[]}"#
+    let decoded = try JSONDecoder().decode(CompletionSettings.self, from: Data(legacyJSON.utf8))
+    #expect(decoded.enableVaultMemorySearch == false)
+    #expect(decoded.debounceMilliseconds == 700)
+
+    // 2. 光标紧后方词中判断
+    #expect(InlineCompletionEngine.isWordContinuationScalar("a") == true)
+    #expect(InlineCompletionEngine.isWordContinuationScalar("字") == true)
+    #expect(InlineCompletionEngine.isWordContinuationScalar("_") == true)
+    #expect(InlineCompletionEngine.isWordContinuationScalar(" ") == false)
+    #expect(InlineCompletionEngine.isWordContinuationScalar("\n") == false)
+    #expect(InlineCompletionEngine.isWordContinuationScalar(",") == false)
+
+    // 3. 缓存精确命中 + 前缀延展命中 + 风格隔离
+    let cache = InlineCompletionCache(maxEntries: 8, ttlSeconds: 300)
+    await cache.store(
+        completion: ", place and so on.",
+        prefix: "It contains verbs, time",
+        suffix: "",
+        styleID: "concise_continue",
+        model: "test-model",
+        memoryEnabled: false
+    )
+    let exact = await cache.lookup(
+        prefix: "It contains verbs, time",
+        suffix: "",
+        styleID: "concise_continue",
+        model: "test-model",
+        memoryEnabled: false
+    )
+    #expect(exact == ", place and so on.")
+
+    let extended = await cache.lookup(
+        prefix: "It contains verbs, time, place",
+        suffix: "",
+        styleID: "concise_continue",
+        model: "test-model",
+        memoryEnabled: false
+    )
+    #expect(extended == " and so on.")
+
+    let wrongStyle = await cache.lookup(
+        prefix: "It contains verbs, time",
+        suffix: "",
+        styleID: "structured_expand",
+        model: "test-model",
+        memoryEnabled: false
+    )
+    #expect(wrongStyle == nil)
+
+    // 4. 补全管线默认开启 disableThinking 并透传用户自定义 maxOutputTokens（0 = nil 不限制）
+    final class OptionsCapturingProvider: LLMProvider, @unchecked Sendable {
+        let providerName = "OptionsCapture"
+        nonisolated(unsafe) var lastOptions: LLMRequestOptions?
+        func listModels() async throws -> [LLMModelInfo] { [] }
+        func checkHealth() async -> Bool { true }
+        func streamChat(messages: [LLMMessage], options: LLMRequestOptions) -> AsyncThrowingStream<String, Error> {
+            lastOptions = options
+            return AsyncThrowingStream { c in
+                c.yield(" and expresses a complete thought.")
+                c.finish()
+            }
+        }
+    }
+
+    let capture = OptionsCapturingProvider()
+    let outUnlimited = try await InlineCompletionEngine().complete(
+        request: InlineCompletionRequest(
+            prefixText: "A sentence always has a subject",
+            style: CompletionStyleProfile.builtInPresets[0],
+            maxPromptTokens: 2048,
+            maxOutputTokens: 0
+        ),
+        provider: capture,
+        model: "test-model"
+    )
+    #expect(capture.lastOptions?.disableThinking == true)
+    #expect(capture.lastOptions?.maxTokens == nil)
+    #expect(outUnlimited == " and expresses a complete thought.")
+
+    _ = try await InlineCompletionEngine().complete(
+        request: InlineCompletionRequest(
+            prefixText: "A sentence always has a subject",
+            style: CompletionStyleProfile.builtInPresets[0],
+            maxPromptTokens: 2048,
+            maxOutputTokens: 96
+        ),
+        provider: capture,
+        model: "test-model"
+    )
+    #expect(capture.lastOptions?.maxTokens == 96)
+
+    // 5. 三态触发模式延迟与旧版 isAutoEnabled 兼容
+    #expect(CompletionSettings(triggerMode: .auto, debounceMilliseconds: 300).effectiveAutoDelayMilliseconds == 300)
+    #expect(CompletionSettings(triggerMode: .pause, pauseMilliseconds: 900).effectiveAutoDelayMilliseconds == 900)
+    #expect(CompletionSettings(triggerMode: .manual).effectiveAutoDelayMilliseconds == nil)
+}
+
+@Test("BookmarkStore 多级文件夹嵌套、防循环保护、拖拽重排与安全删除提升")
+func bookmarkStoreNestedFoldersAndDragReorder() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let store = try BookmarkStore(layout: layout)
+
+    // 1. 创建顶层分组与嵌套子分组
+    let (lang, _) = try await store.createFolder(name: "语言学习")
+    let (projects, _) = try await store.createFolder(name: "核心项目")
+    let (grammar, _) = try await store.createFolder(name: "语法", parentID: lang.id)
+    let (sentence, _) = try await store.createFolder(name: "句型结构", parentID: grammar.id)
+
+    #expect(grammar.parentID == lang.id)
+    #expect(sentence.parentID == grammar.id)
+
+    // 2. 防循环保护：不能把「语言学习」拖入自身的子/孙分组「语法」或「句型结构」
+    let afterCycleAttempt = try await store.moveFolder(id: lang.id, toParentID: sentence.id)
+    #expect(afterCycleAttempt.folders.first(where: { $0.id == lang.id })?.parentID == nil)
+
+    // 3. 合法嵌套：把「核心项目」拖入「语言学习」再提升回顶层
+    let nested = try await store.moveFolder(id: projects.id, toParentID: lang.id)
+    #expect(nested.folders.first(where: { $0.id == projects.id })?.parentID == lang.id)
+
+    let promoted = try await store.moveFolder(id: projects.id, toParentID: nil)
+    #expect(promoted.folders.first(where: { $0.id == projects.id })?.parentID == nil)
+
+    // 4. 拖拽排序分组：将「核心项目」排到「语言学习」之前
+    let reorderedFolders = try await store.reorderFolder(id: projects.id, beforeFolderID: lang.id)
+    let topIDs = reorderedFolders.folders.filter { $0.parentID == nil }.map(\.id)
+    #expect(topIDs == [projects.id, lang.id])
+
+    // 5. 书签条目拖拽排序与跨组移动
+    let a1 = UUID()
+    let a2 = UUID()
+    _ = try await store.upsertEntry(title: "Sentence", target: .anchor(a1), folderID: grammar.id)
+    let withTwo = try await store.upsertEntry(title: "Predicate", target: .anchor(a2), folderID: grammar.id)
+    let e1 = try #require(withTwo.entries.first { $0.title == "Sentence" })
+    let e2 = try #require(withTwo.entries.first { $0.title == "Predicate" })
+
+    let reorderedEntries = try await store.reorderEntry(id: e2.id, beforeEntryID: e1.id)
+    let grammarTitles = reorderedEntries.entries.filter { $0.folderID == grammar.id }.map(\.title)
+    #expect(grammarTitles == ["Predicate", "Sentence"])
+
+    // 6. 安全删除中间分组「语法」：子分组「句型结构」与书签应无损提升到父分组「语言学习」
+    let afterDelete = try await store.deleteFolder(id: grammar.id, keepEntriesAtTopLevel: true)
+    #expect(!afterDelete.folders.contains { $0.id == grammar.id })
+    #expect(afterDelete.folders.first(where: { $0.id == sentence.id })?.parentID == lang.id)
+    #expect(afterDelete.entries.filter { $0.folderID == lang.id }.count == 2)
+}
 

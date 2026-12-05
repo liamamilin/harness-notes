@@ -45,34 +45,34 @@
 
 | 能力域 | 传统开源笔记常见功能 | HarnessNotes 决策 | 说明与落地方式 |
 | :--- | :--- | :--- | :--- |
-| **1. 捕捉与写作** | 沉浸式无干扰 Markdown 写作 | **Keep** | Main Pane 100% 纯粹写作纸张，未来升级 TextKit 2 实时渲染 |
-| | 全局快捷键 Quick Capture 浮窗 | **Keep** | `⌥⇧Space` 随处唤起，写入即隐退（借鉴 Memos / Blinko） |
-| | 图片/文件拖拽粘贴与本地附件管理 | **Keep** | 统一落盘至 `raw/assets/`，Markdown 相对路径引用 |
-| | 剪贴板摘录 / 网页剪藏 / 语音转写 | **Keep (Phase 2-3)** | 全部作为 `RawEntry`（区分 `source`）写入不可变原始流 |
-| | 块级大纲编辑（Logseq 式强制缩进） | **Cut** | 不强迫大纲格式，保持自由自然段写作 |
-| | 无限白板 / 绘图画布（AFFiNE / Excalidraw） | **Cut** | 保持文字与思考纯粹性；仅支持渲染 Mermaid 文本图表 |
-| **2. 组织与导航** | 左侧多层嵌套文件夹目录树 | **Cut（核心禁忌）** | 彻底消灭目录树！改用「多标签 + 横向书签栏 + `⌘K` 直达」 |
-| | 顶部多标签工作上下文 + 书签栏收藏 | **Keep（差异化创新）** | 参考浏览器但不 1:1 复刻：砍掉常驻地址栏，只留标签栏 + 书签栏 |
-| | 手动建双向链接 `[[Page]]` 与星云图谱 | **Transform** | 不强迫手动连线；由后台向量检索 + Gardening 自动发现关联与冲突 |
-| | 手动打标签分类与维护目录页（MOC） | **Transform** | 允许随手写 `#标签`，但聚类与聚合视图完全交由 Harness 按需编译 |
+| **1. 捕捉与写作** | 沉浸式无干扰 Markdown 写作 | **Keep（已实现）** | Main Pane 100% 纯粹写作纸张，原生 AppKit `LiveMarkdownStyler` 实时语法隐藏 + 中英双语行内幽灵字补全（FIM / LRU 缓存）+ Apple Writing Tools |
+| | 全局快捷键 Quick Capture 浮窗 | **Keep（已实现）** | `⌥⇧Space` 随处唤起，写入即隐退（借鉴 Memos / Blinko） |
+| | 图片/文件拖拽粘贴与本地附件管理 | **Keep（已实现）** | 统一落盘至 `raw/assets/YYYY-MM/`，编辑态顶部内联缩略图画廊 + 点击放大灯箱 |
+| | 剪贴板摘录 / 网页剪藏 / 语音转写 | **Keep (M5 规划)** | 全部作为 `RawEntry`（区分 `source`）写入不可变随记 |
+| | 块级大纲编辑（Logseq 式强制缩进） | **Cut** | 不强迫大纲格式，保持自由自然段写作；提供浮动 H1–H3 大纲目录（`⌘⇧O`）快速跳转 |
+| | 无限白板 / 绘图画布（AFFiNE / Excalidraw） | **Cut** | 保持文字与思考纯粹性；内置离线原生 SwiftUI Mermaid 流程图/时序图渲染 |
+| **2. 组织与导航** | 左侧多层嵌套物理文件夹目录树 | **Cut（核心禁忌）** | 彻底消灭左侧物理目录树！改用「多标签（含会话恢复）+ 横向书签分组栏 + `⌘K` 直达」 |
+| | 顶部多标签工作上下文 + 书签栏收藏 | **Keep（已实现）** | 参考浏览器但不 1:1 复刻：砍掉常驻地址栏，保留多标签 + 书签栏（支持虚拟多级嵌套分组、级联菜单、原生拖拽排序/归类）+ `⌘D` 收藏浮窗 |
+| | 手动建双向链接 `[[Page]]` 与星云图谱 | **Transform（已实现）** | 不强迫手动维护图谱；同时支持轻量的 `[[` 联想补全 + `⌘+点击` 跳转，后台由向量检索与 AI 整理自动发现关联 |
+| | 手动打标签分类与维护目录页（MOC） | **Transform（已实现）** | 允许随手写 `#标签`（支持历史标签自动补全），聚类与聚合视图完全交由 Harness 按需生成 |
 | | 关系型多维表格 / 看板 / 日历 / Object Schema | **Cut** | 拒绝把笔记软件做成项目管理/填表工具 |
-| **3. 检索与回顾** | 全文关键词检索（FTS5） | **Keep** | GRDB + FTS5 + 中文子串回退，`⌘K` 毫秒级直达 |
-| | 本地语义向量混合检索 | **Keep (Phase 2)** | `sqlite-vec` 单文件本地向量 + BM25 混合召回（RRF 融合） |
-| | 间隔重复闪卡（SRS） | **Cut** | 非核心主线；用「苏格拉底式观点冲突回顾卡片」替代死记硬背 |
-| | 每日/每周回顾 | **Transform** | 由 `GardeningActor` 根据 `review_cadence` 后台静默生成洞察与待审 PR |
-| **4. AI 协作与可控性** | 通用 AI 聊天问答 / 总结 | **Transform** | 升级为「页内协作者」：感知当前写作草稿 + `@` 跨标签引用 + 强制溯源 `[#N]` |
-| | AI 直接改写/覆盖用户文档 | **Cut（安全红线）** | 锚点文档严禁直接覆写；强制走 **Nimbalyst 行内 Diff 安全阀** |
-| | 按需编译动态视图（我想要什么） | **Keep（原语 1）** | 大纲 / 时间线 / 对比表 / 卡片，强溯源、随时重编、一键 Pin 为锚点 |
-| | 差异纠偏（我期望什么不同） | **Keep（原语 2）** | 针对动态视图持续纠偏，并可一键将纠偏沉淀为长期偏好规则 |
-| | 个人认知宪法（我的偏好是什么） | **Keep（原语 3）** | 显性化 `policy/constitution.yaml`，约束所有后台 Agent 与视图编译 |
-| **5. 存储与数据主权** | 本地纯文本透明文件（MD / JSONL / YAML） | **Keep** | `~/Documents/HarnessVault/`，Finder 直接可读，零厂商锁定 |
-| | Event Sourcing（原始流不可变 + 编译层可重编） | **Keep（架构护栏）** | `raw/` 只增不改；换模型或改偏好时可一键全量重编 `compiled/` |
-| | 锚点文档版本快照（File History） | **Keep（借鉴 Nimbalyst）** | 每次合并 Diff 或手动保存留轻快照，随时一键回滚 |
-| | 外部编辑器协同（`FSEvents` 监听） | **Keep (Phase 2)** | 允许用 VS Code / Obsidian / 终端修改锚点文件，App 自动同步 |
-| **6. 模型与隐私** | 本地模型优先（Ollama / MLX Swift） | **Keep** | 默认本地运行、零 API 成本、数据不出本机 |
-| | 多模型分层路由（本地小模型 + 云端强推理） | **Keep (Phase 2)** | 协议抽象支持 OpenAI / Anthropic / Gemini / Ollama，按任务路由 |
-| **7. 同步与扩展** | 自建云端账号/服务器/多人实时协作 | **Cut** | 专注个人单机极致体验；多端同步兼容 iCloud Drive / Git / Syncthing |
-| | 重型第三方 JS 插件市场 | **Cut（v1-v2）** | 先用 MCP Server / Apple Shortcuts 开放数据与能力，不背插件沙盒包袱 |
+| **3. 检索与回顾** | 全文关键词检索（FTS5） | **Keep（已实现）** | GRDB + FTS5 + 中文子串回退，`⌘K` 毫秒级直达 |
+| | 本地语义向量混合检索 | **Keep（已实现）** | 单文件 SQLite `entry_vectors` + Apple Accelerate `vDSP_dotpr` SIMD 余弦近邻 + RRF 融合（十万级以上可平滑升级 `sqlite-vec`） |
+| | 间隔重复闪卡（SRS） | **Cut** | 非核心主线；用「思考提醒」卡片替代死记硬背 |
+| | 每日/每周回顾 | **Transform（已实现）** | 由 `GardeningActor` 按节奏后台静默生成自动主题、思考提醒与受保护笔记修改建议 |
+| **4. AI 协作与可控性** | 通用 AI 聊天问答 / 总结 | **Transform（已实现）** | 升级为 Chrome「问问 Gemini」级侧边栏 + **15 工具 Harness Agent**：显式共享当前页、`@` 跨文档/分组引用、多会话历史、可直接安全操作工作区 |
+| | AI 直接改写/覆盖用户文档 | **Cut（安全红线）** | 受保护笔记严禁直接覆写；强制走 **Nimbalyst 行内修改建议安全阀** |
+| | 按需生成 AI 视图（我想要什么） | **Keep（已实现）** | 大纲 / 时间线 / 对比表 / 卡片，强溯源、随时重编、一键存为笔记 |
+| | 视图调整（我期望什么不同） | **Keep（已实现）** | 针对 AI 视图持续微调，并可一键将要求沉淀为长期偏好规则 |
+| | AI 偏好与补全风格（我的偏好是什么） | **Keep（已实现）** | 显性化 `policy/constitution.yaml` 与 `policy/completion_styles.json`，约束整理、对话与行内幽灵字补全 |
+| **5. 存储与数据主权** | 本地纯文本透明文件（MD / JSONL / YAML） | **Keep（已实现）** | `~/Documents/HarnessVault/`，Finder 直接可读，零厂商锁定 |
+| | Event Sourcing（随记不可变 + 衍生层可重编） | **Keep（已实现）** | `raw/` 只增不改；随记升级为笔记后保持 `sourceRawEntryID` 双向关联；随时一键重新整理全部 |
+| | 笔记版本历史（File History） | **Keep（已实现）** | 每次接受修改或保存自动留档至 `anchors/.history/`（近 40 个快照），随时预览对比与一键恢复 |
+| | 外部编辑器协同（`FSEvents` 监听） | **Keep（已实现）** | 允许用 VS Code / Obsidian / 终端修改笔记与偏好文件，App 450ms 防抖热重载 |
+| **6. 模型与隐私** | 本地优先 + 云端免费/强推理双轨路由 | **Keep（已实现）** | 支持 OpenCode Go（默认免费模型 `auto-free` 自动探测与容灾）、本地 Ollama、OpenAI / Anthropic / Gemini / OpenAI 兼容接口 + macOS Keychain |
+| | 离线零配置本地语义向量 | **Keep（已实现）** | 默认 macOS 内置 `NaturalLanguage` 离线语义向量，也支持 Ollama / OpenAI / Gemini Embedding |
+| **7. 同步与扩展** | 自建云端账号/服务器/多人实时协作 | **Cut** | 专注个人单机极致体验；提供同步友好缓存模式（`index.sqlite` 独立落本机 Caches），完美兼容 iCloud Drive / Git / Syncthing |
+| | 重型第三方 JS 插件市场 | **Cut（v1-v2）** | 规划通过本地 MCP Server / Apple Shortcuts（M5）开放数据与能力，不背插件沙盒包袱 |
 
 ---
 

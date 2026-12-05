@@ -1,82 +1,77 @@
-# 03. 分阶段研发路线图、原型缺陷清单与验收标准
+# 03. 分阶段研发路线图、缺陷清零台账与验收标准
+
+> **可验证基准日期**：2026-12-05（`HarnessCore` 单测 **17/17 全部通过**，`HarnessNotes.app` Debug 构建 **BUILD SUCCEEDED**）。
 
 ---
 
-## 0. 当前进展总览与已清零缺陷
+## 0. 当前进展总览
 
-- **Milestone 1（原型收口与纯净写作闭环）**：✅ 已完成（含 6 项原型 Bug 修复、浅/深色 `HarnessTheme`、书签分组与书签管理、图片粘贴拖拽、可点击来源气泡）
-- **Milestone 2（本地语义混合检索与多模型双轨路由）**：✅ 已完成（Accelerate SIMD 向量 + RRF 混合检索、Apple NL 离线语义 + Ollama / OpenAI / Anthropic / Gemini + Keychain + 同步友好缓存）
-- **Milestone 3（后台自主整理与认知演化闭环）**：✅ 已完成（`GardeningActor` 三重触发 + 自动主题 + 思考提醒 + 受保护笔记自动修改建议 + 重新整理全部）
-- **Milestone 4（精修写作体验、行内审阅与外部互通）**：✅ 已完成（行内红删绿增精准替换 + 编辑后再接受 + `⌥↑`/`⌥↓` 逐块跳转 + 笔记版本历史与恢复 + 实时 Markdown 样式编辑器 & Apple Writing Tools + 离线原生 Mermaid 图表预览 + `FSEvents` 外部热监听 + Markdown 批量导入导出）
-- **术语收束规范**：✅ 已建立 [04_TERMINOLOGY_GUIDE.md](./04_TERMINOLOGY_GUIDE.md) 并全面落地至 UI 文案
-- **下一阶段**：**Milestone 5**（本地 MCP Server、网页剪藏 / Shortcuts、语音速记转写、MLX Swift 纯端侧推理）
+- **Milestone 1（原型收口与纯净写作闭环）**：✅ 已完成
+- **Milestone 2（本地语义混合检索与多模型双轨路由）**：✅ 已完成
+- **Milestone 3（后台自主整理与认知演化闭环）**：✅ 已完成
+- **Milestone 4（行内修改建议精修、版本历史、热监听、Mermaid 与导入导出）**：✅ 已完成
+- **Milestone 4.5（深度写作体验 Phase A/B + OpenCode Go + 15 工具 Harness Agent + 问问 Gemini 侧边栏 + 行内幽灵字补全）**：✅ 已完成
+- **术语收束与文档治理**：✅ 已完成（[04_TERMINOLOGY_GUIDE.md](./04_TERMINOLOGY_GUIDE.md)、[README.md](../README.md)、旧 v1 蓝图已归档至 [docs/archive/ARCHIVE_INDEX.md](./archive/ARCHIVE_INDEX.md)）
+- **下一阶段**：**Milestone 5**（本地 MCP Server、外部捕捉入口、写作时相关历史随记轻提示）
 
-### 已清零的 v0.1 原型 Bug 清单
+### 已清零的历史缺陷台账
 
 | ID | 位置 | 现象与根因 | 状态 |
 | :--- | :--- | :--- | :--- |
 | **BUG-01** | 顶部标签栏左上角 | macOS 红黄绿窗口按钮与标签栏上下错位 | ✅ 已修复 |
-| **BUG-02** | 书签栏管理 | 误将新建空文档放在书签栏；缺少分组与管理 | ✅ 已重构为完整书签分组 + `⌘D` 收藏浮窗 + 书签管理器 |
+| **BUG-02** | 书签栏管理 | 误将新建空文档放在书签栏；缺少分组与管理 | ✅ 已重构为书签分组 + `⌘D` 浮窗 + 书签管理 |
 | **BUG-03** | 顶部 `+` 新建标签 | 点击 `+` 未开启独立草稿写作页 | ✅ 已修复（多写作页独立草稿） |
 | **BUG-04** | AI 视图持久化 ID | 编译与重编时产生重复条目 | ✅ 已修复 |
 | **BUG-05** | `⌘K` 命令栏键盘导航 | 缺少 `↑ / ↓` 高亮与滚动 | ✅ 已修复 |
-| **BUG-06** | 写作草稿防丢 | 未提交草稿重启丢失 | ✅ 已修复（`DraftStore` 自动暂存恢复） |
+| **BUG-06** | 写作草稿防丢 | 未提交草稿重启丢失 | ✅ 已修复（`DraftStore` + 切出/退出强落盘） |
 | **BUG-07** | 浅色模式灰暗 | `underPageBackgroundColor` 在浅色模式下发泥灰 | ✅ 已修复（`HarnessTheme` 动态表面色） |
+| **BUG-08** | 中文输入法组词丢失 | 组词期间 `textViewDidChangeSelection` 触发 SwiftUI 重绘覆写 `textView.string` 且标题回车残留粗体 | ✅ 已修复（三处 `hasMarkedText()` 守卫 + `typingAttributes` 重置） |
+| **BUG-09** | 重启后标签页重置 | 重启 App 后仅打开空白写作页，未恢复上次打开的笔记标签 | ✅ 已修复（`compiled/workspace_tabs.json` Chrome 级会话恢复） |
+| **BUG-10** | 随记升级后关系不明 | 随记转为笔记并改名后，随记页仍显示「转为笔记」且易重复创建 | ✅ 已修复（`sourceRawEntryID` 双向关联 + 实时同步绿色跳转胶囊） |
+| **BUG-11** | 自动保存反复弹窗 | 编辑受保护笔记自动保存时反复触发「已更新书签名称」Toast | ✅ 已修复（标题未变化早返回 + `syncAnchorTitleEverywhere` 静默更新） |
+| **BUG-12** | 书签栏拉高与拖拽失效 | 占位容器撑高书签栏，且 SwiftUI `Menu`/`Button` 吞掉拖拽手势 | ✅ 已修复（固定 32pt 高度 + 纯布局视图 `.draggable` + 原生级联 `NSMenu`） |
+| **BUG-13** | 补全风格重启回退默认 | 切换补全风格后磁盘写入静默失败导致重启回退默认风格 | ✅ 已修复（`UserDefaults` 镜像 `activeStyleID` + 写盘失败显性报错） |
+| **BUG-14** | 幽灵字折行与英文截断 | 长句补全行尾无遮挡时仍弹下方浮卡，且中英文字数预算失衡 | ✅ 已修复（无遮挡行内自然折行流 + 双语自动识别与 `2.4x` 英文预算） |
 
 ---
 
 ## 1. 分阶段研发路线图（Milestones）
 
-### Milestone 1：原型收口与「天天能用起来」的写作闭环（1 周） ✅
-> **目标**：修完上述 6 个原型缺陷，把日常捕捉、纯净写作、书签管理和本地 Ollama 对话打磨到零卡顿、可长期自用。
+### Milestone 1：原型收口与纯净写作闭环 ✅
+- [x] 修复 **BUG-01 ~ BUG-07**，建立浅/深色 `HarnessTheme` 与完整书签分组系统。
+- [x] 支持附件图片粘贴/拖拽归档（`raw/assets/YYYY-MM/`）与右侧 AI 栏 `[#N]` 可点击引用来源气泡。
+- [x] 完成术语收束规范（[04_TERMINOLOGY_GUIDE.md](./04_TERMINOLOGY_GUIDE.md)）。
 
-- [x] 修复 **BUG-01 ~ BUG-06**（窗口齐平、书签右键管理、首行标题同步、多写作标签、视图去重、`⌘K` 方向键、草稿防丢）。
-- [x] 支持 **附件图片拖拽/粘贴**（自动落盘 `raw/assets/YYYY-MM/`，原始流与锚点文档均可预览图片）。
-- [x] 优化 **右侧 AI 侧边栏 Markdown 渲染**（代码块、列表、加粗与 `[#N]` 可点击溯源气泡，点一下直接浮现对应原始流原话）。
-- [ ] **验收标准**：你愿意把日常 100% 的临时想法与至少 3 篇核心锚点文档迁移到 HarnessNotes 中连续使用 3 天无阻塞。
+### Milestone 2：混合语义检索与多模型双轨路由 ✅
+- [x] 落地单文件 SQLite `entry_vectors` + Apple Accelerate `vDSP_dotpr` SIMD 精确余弦检索 + RRF 混合融合。
+- [x] 内置零配置离线 macOS `NaturalLanguage` 语义向量 + Ollama / OpenAI / Gemini Embedding。
+- [x] 接入 OpenAI / Anthropic / Gemini / OpenAI-Compatible + macOS Keychain + 主力/轻量双轨路由 + 同步友好缓存模式。
 
----
+### Milestone 3：后台自主整理（`GardeningActor`）与认知演化闭环 ✅
+- [x] 三重触发（定时 / 累积新随记 / 手动）生成自动主题、思考提醒与受保护笔记自动修改建议。
+- [x] 一键「重新整理全部」与整理观测面板（[GardeningHubView.swift](../HarnessNotesApp/Views/GardeningHubView.swift)）。
 
-### Milestone 2：混合语义检索与多模型路由（1–2 周） ✅
-> **目标**：突破纯关键词检索的局限，让「我想要什么」真正能按意思召回，同时支持按需切换云端强模型。
+### Milestone 4：行内审阅精修、版本历史、热监听与外部互通 ✅
+- [x] 结构化 JSON 段级精准红删绿增替换（`replace` / `append`）、「编辑后再接受」、`⌥↑` / `⌥↓` 逐块跳转。
+- [x] 受保护笔记版本历史（`anchors/.history/<id>.json`，近 40 个快照，预览与一键无损恢复）。
+- [x] 评估 `swift-markdown-engine` 后改用原生 AppKit `LiveMarkdownStyler` 实时排版 + Apple Writing Tools。
+- [x] 离线原生 SwiftUI Mermaid 图表渲染（[MermaidDiagramView.swift](../HarnessNotesApp/Views/MermaidDiagramView.swift)）。
+- [x] `FSEvents` 外部文件热监听（[VaultFileWatcher.swift](../Packages/HarnessCore/Sources/HarnessCore/Storage/VaultFileWatcher.swift)）与 Markdown 批量导入/导出（[MarkdownTransfer.swift](../Packages/HarnessCore/Sources/HarnessCore/Storage/MarkdownTransfer.swift)）。
 
-- [x] 落地 **单文件 SQLite 向量表 + Accelerate `vDSP` SIMD 余弦近邻检索**（`entry_vectors` + 自动检测 Embedding 模型变化重算）。
-- [x] 实现 **`EmbeddingProvider`** 异步队列（内置零配置离线 macOS `NaturalLanguage` 语义向量 + 本地 Ollama `/api/embed` + OpenAI / Gemini Embedding，后台静默向量化新记录，不卡主线程）。
-- [x] 升级 `ViewCompilerActor` 与 `IngestionActor` 为 **Hybrid Retrieval（FTS5 BM25 + 本地语义向量 + RRF 融合）**，检索结果标注 `混合 / 语义 / 关键词`。
-- [x] 扩展 `LLMProvider`：新增 **OpenAI / Anthropic Claude / Google Gemini / OpenAI-Compatible** 纯 Swift 流式接入 + **macOS Keychain** 安全存储 API Key + **Fast / Reasoning 双轨路由配置**。
-- [x] 适配跨设备同步友好布局：支持在设置中一键开启把 `index.sqlite` 独立存放到本机 Caches 目录（Vault 目录保持 100% 纯文本）。
-- [ ] **验收标准**：输入与原文措辞完全不同的概念提问（如原文写“避免当图书管理员”，搜“整理心智负担”），能准确召回原文并编译出带溯源的动态视图。
-
----
-
-### Milestone 3：后台自主园艺（`GardeningActor`）与认知演化闭环（2 周） ✅
-> **目标**：让 Harness 真正“活”起来——你只管写，后台在空闲时替你聚类、发现矛盾、并给锁定锚点发起行内 Diff PR。
-
-- [x] 实现 **`GardeningActor` 调谐循环**：支持按 `reviewCadence` 定时触发、累积 3 条新碎片自动触发与手动触发。
-- [x] **流沙区自动聚类**：根据 `constitution.yaml` 与近期 `steering_history.jsonl`，后台将碎片聚合成 `compiled/topics/*.md` + 主题卡片。
-- [x] **苏格拉底观点冲突探测**：识别观点张力、思考演进与待解问题，生成洞察卡片（支持在右侧 AI 展开讨论、编译对比视图或忽略）。
-- [x] **自动锚点匹配 PR**：后台自动判断新碎片是否与某篇锁定锚点高度相关，严守安全阀铁律仅提交结构化 `DiffHunk`（绝不直接写文件），在书签栏与标签页亮起橙点。
-- [x] **一键全量重编（Rebuild `compiled/`）** + 园艺运行状态观测面板（[GardeningHubView.swift](file:///Volumes/个人资料/2026/开发项目/harness-notes/HarnessNotesApp/Views/GardeningHubView.swift)）。
-- [ ] **验收标准**：连续记录 15–20 条零散想法，不建目录、不手动归档，后台自动生成清晰主题聚合，并向相关锚点文档发起至少 1 条有价值的 Nimbalyst 行内 Diff PR。
+### Milestone 4.5：深度写作体验 + OpenCode Go + 应用内 Harness Agent + 幽灵字补全 ✅
+- [x] **写作体验 Phase A/B**：统一 `MarkdownEditorView` 内核、智能列表/待办续行、格式化快捷键、`⌘F`/`⌥⌘F` 查找替换、`/` 斜杠命令、选中悬浮工具条 + 选中即 AI、编辑态内联图片画廊与灯箱、非当前行隐藏语法符号、段落专注模式、打字机居中滚动、浮动大纲目录（`⌘⇧O`）、纯净写作模式（`⌘⇧\`）、`[[` 双向笔记引用与 `#` 标签自动补全。
+- [x] **随记体验与双向关联**：点击随记展开阅读详情、一键转为受保护笔记/继续写、`sourceRawEntryID` 实时关联胶囊与防重复创建。
+- [x] **OpenCode Go 免费模型原生接入**：[OpenCodeGoProvider.swift](../Packages/HarnessCore/Sources/HarnessCore/LLM/OpenCodeGoProvider.swift) 自动读取密钥、支持 `auto-free` 实时探测免费模型与自动容灾，设为默认主力/轻量轨。
+- [x] **15 工具应用内 Harness Agent + Chrome「问问 Gemini」侧边栏**：[AgentHarnessEngine.swift](../Packages/HarnessCore/Sources/HarnessCore/Engine/AgentHarnessEngine.swift) 跨模型多步工具调用、显式共享当前页胶囊、`@` 跨文档/书签分组提及、多会话历史（`compiled/chat_sessions.json`）、`自动 / 仅对话` 模式切换、动态页面感知推荐与 Agent 操作脉冲发光边框。
+- [x] **Chrome 式多级虚拟嵌套书签与原生拖拽**：`BookmarkFolder.parentID` 多级嵌套（防成环校验）、书签栏原生级联 `NSMenu`、书签栏与书签管理页全流程拖拽（排序/入组嵌套/面包屑与顶层移出）、AI 侧边栏 `@分组` 递归展开。
+- [x] **行内幽灵字补全（Inline Ghost Text）与双语低 Token 管线**：[InlineCompletionEngine.swift](../Packages/HarnessCore/Sources/HarnessCore/Engine/InlineCompletionEngine.swift)、无遮挡行内自然折行幽灵字（停顿自动 + 词中防误触 + `⌥Tab` 手动 + `Tab` 全接 + `⌘→` 逐句 + `Esc` 忽略）、中英文自动识别、`FIMCompletionProvider`（Ollama `/api/generate` + `think: false`）、前端 `InlineCompletionCache`（LRU + 前缀续接）、默认关闭的「补全时启用记忆向量检索」全局开关、4 套内置风格与双重持久化。
+- [x] **Chrome 级打开标签页会话恢复**：`compiled/workspace_tabs.json` 持久化与切出/退出强落盘。
 
 ---
 
-### Milestone 4：Nimbalyst 级精修体验与原生富文本编辑器（2 周） ✅
-> **目标**：把受保护笔记的写作、审阅与外部互通打磨到原生 macOS 高水准。
-
-- [x] 升级 **行内修改建议交互**：
-  - 升级 `ViewCompilerActor` 为结构化 JSON 精准段级替换（`replace` / `append`），产出真实红删绿增 Diff；
-  - 支持「编辑后再接受（Edit & Accept）」与快捷键逐块跳转（`⌥↓` / `⌥↑` + `1/N` 焦点定位）；
-  - 实现 **笔记版本历史（File History）**：每次保存或接受修改建议自动留档至 `anchors/.history/<id>.json`（保留近 40 个快照），支持预览对比与一键恢复。
-- [x] 评估 `nodes-app/swift-markdown-engine`（目前为 0.1.0 alpha / Swift 5.9+，风险较高），改为基于原生 AppKit `NSTextView` 落地 **`LiveMarkdownStyler`** 实时 Markdown 排版（标题、加粗、斜体、行内/围栏代码、引用、任务列表、标签、中文输入法 `hasMarkedText()` 防打断）并开启 macOS 15.1+ **Apple Writing Tools**。
-- [x] 支持 **Mermaid 架构图/流程图离线原生预览**（[MermaidDiagramView.swift](file:///Volumes/个人资料/2026/开发项目/harness-notes/HarnessNotesApp/Views/MermaidDiagramView.swift)，支持 `flowchart` / `graph` / `sequenceDiagram` 及源码切换，覆盖受保护笔记与 AI 视图）。
-- [x] 实现 **`FSEvents` 外部文件热监听**（[VaultFileWatcher.swift](file:///Volumes/个人资料/2026/开发项目/harness-notes/Packages/HarnessCore/Sources/HarnessCore/Storage/VaultFileWatcher.swift)，450ms 防抖与内部写入防回环）与 **Markdown 批量导入/导出**（[MarkdownTransfer.swift](file:///Volumes/个人资料/2026/开发项目/harness-notes/Packages/HarnessCore/Sources/HarnessCore/Storage/MarkdownTransfer.swift)，支持导入为随记或受保护笔记并自动建立书签分组）。
-- [ ] **验收标准**：在受保护笔记中与 AI 协作完成一篇 2000 字技术方案，全程通过行内修改建议逐块审阅合并，且随时可在外部编辑器/Finder 同步读写无冲突。
-
----
-
-### Milestone 5：开放生态与认知入口拓展（持续演进）
-- [ ] **本地 MCP Server**：将 HarnessNotes 的检索、溯源读取与“向锁定锚点提交 Diff PR（受安全阀保护）”暴露为本地 MCP 工具，让外部 Coding Agent（Antigravity / Claude Code / Codex）也能安全读写你的知识底座。
-- [ ] **网页剪藏 / 剪贴板增强 / Apple Shortcuts**。
-- [ ] **语音速记本地转写（Apple Speech / Whisper.cpp）**。
-- [ ] **MLX Swift 纯本地端侧推理**（可选彻底摆脱 Ollama 外部进程依赖）。
+### Milestone 5：开放生态、轻记忆提示与多形态认知入口（下一阶段）
+- [ ] **本地 MCP Server**：将 HarnessNotes 的语义检索、溯源读取、写入随记与向受保护笔记提交修改建议暴露为本地 MCP 工具，让 Antigravity / Claude Code / Codex 等外部 Coding Agent 安全读写你的个人知识库。
+- [ ] **写作时「历史相关随记」轻提示**：写作过程中后台基于本地向量库极克制提示曾写过的相关旧随记，点击展开不打断心流。
+- [ ] **隐式偏好演化**：根据用户连续拒绝某类修改建议或高频调整视图的习惯，后台主动建议沉淀新 AI 偏好。
+- [ ] **外部捕捉拓展**：网页剪藏 / 剪贴板增强 / Apple Shortcuts / 本地语音速记转写（Apple Speech / Whisper.cpp）。
+- [ ] **MLX Swift 纯本地端侧推理**（低优先级，按需开启）。

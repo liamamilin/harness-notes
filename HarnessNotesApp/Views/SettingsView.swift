@@ -10,27 +10,43 @@ struct SettingsView: View {
     @State private var anthropicKey: String = ""
     @State private var geminiKey: String = ""
     @State private var compatibleKey: String = ""
+    @State private var editingStyleID: String = ""
+    @State private var maxPromptTokensText: String = ""
+    @State private var maxOutputTokensText: String = ""
 
     var body: some View {
-        TabView {
+        TabView(selection: $appState.selectedSettingsTab) {
             modelsAndRoutingTab
                 .tabItem {
                     Label("模型", systemImage: "cpu")
                 }
+                .tag(SettingsTab.models)
+
+            completionStylesTab
+                .tabItem {
+                    Label("补全", systemImage: "sparkle")
+                }
+                .tag(SettingsTab.completion)
 
             embeddingsTab
                 .tabItem {
                     Label("语义搜索", systemImage: "point.3.connected.trianglepath.dotted")
                 }
+                .tag(SettingsTab.embeddings)
 
             vaultAndSyncTab
                 .tabItem {
                     Label("数据与同步", systemImage: "externaldrive")
                 }
+                .tag(SettingsTab.vault)
         }
-        .frame(width: 580, height: 470)
+        .frame(width: 660, height: 520)
         .onAppear {
             loadKeysFromKeychain()
+            if editingStyleID.isEmpty {
+                editingStyleID = appState.completionSettings.activeStyle.id
+            }
+            syncTokenInputFields()
         }
     }
 
@@ -217,16 +233,390 @@ struct SettingsView: View {
                         appState.persistRouterConfig()
                     }
                 ))
-                SecureField("OpenAI 兼容 API Key", text: $compatibleKey)
+                SecureField("DeepSeek / OpenAI 兼容 API Key（留空自动读 .env）", text: $compatibleKey)
                     .onChange(of: compatibleKey) { _, val in
                         try? KeychainStore.save(key: val, account: ProviderKind.openAICompatible.keychainAccount)
                     }
+                if appState.routerConfig.compatibleBaseURL.lowercased().contains("deepseek") {
+                    Text("DeepSeek 密钥状态：\(DeepSeekKeyResolver.keySourceDescription(keychainKey: compatibleKey))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
     }
 
-    // MARK: - 2. 语义向量检索配置
+    // MARK: - 2. 行内幽灵字补全风格管理与触发配置
+
+    private var completionStylesTab: some View {
+        VStack(spacing: 0) {
+            // 顶部触发模式与 Token/延迟配置条
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Text("触发模式")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Picker("", selection: Binding(
+                        get: { appState.completionSettings.triggerMode },
+                        set: { mode in appState.selectCompletionTriggerMode(mode) }
+                    )) {
+                        ForEach(CompletionTriggerMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 270)
+
+                    Spacer()
+
+                    Text("⌥Tab 触发 · Tab 接受 · ⌘→ 逐句 · Esc 忽略")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+
+                Text(appState.completionSettings.triggerMode.detailHint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Toggle("补全时启用记忆向量检索", isOn: Binding(
+                        get: { appState.completionSettings.enableVaultMemorySearch },
+                        set: { val in appState.updateCompletionSettings { $0.enableVaultMemorySearch = val } }
+                    ))
+                    .font(.system(size: 12))
+
+                    Text("默认关闭，开启后会检索历史随记并增加延迟与 Token")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                }
+
+                HStack(spacing: 12) {
+                    switch appState.completionSettings.triggerMode {
+                    case .auto:
+                        Text("防抖延迟")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { Double(appState.completionSettings.debounceMilliseconds) },
+                                set: { val in appState.updateCompletionSettings { $0.debounceMilliseconds = Int(val) } }
+                            ),
+                            in: 250...600,
+                            step: 50
+                        )
+                        .frame(maxWidth: 180)
+                        Text("\(appState.completionSettings.debounceMilliseconds) ms")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .trailing)
+                    case .pause:
+                        Text("停顿延迟")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { Double(appState.completionSettings.pauseMilliseconds) },
+                                set: { val in appState.updateCompletionSettings { $0.pauseMilliseconds = Int(val) } }
+                            ),
+                            in: 500...2500,
+                            step: 100
+                        )
+                        .frame(maxWidth: 180)
+                        Text("\(appState.completionSettings.pauseMilliseconds) ms")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 60, alignment: .trailing)
+                    case .manual:
+                        Text("仅手动触发（按 ⌥Tab 发起请求，平时不消耗 Token）")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("恢复默认预设") {
+                        appState.resetCompletionStylesToDefaults()
+                        editingStyleID = appState.completionSettings.activeStyle.id
+                        syncTokenInputFields()
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 16) {
+                    HStack(spacing: 6) {
+                        Text("最大输入")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        TextField("2048", text: $maxPromptTokensText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 72)
+                            .onChange(of: maxPromptTokensText) { _, val in
+                                let digits = val.filter(\.isNumber)
+                                if digits != val { maxPromptTokensText = digits }
+                                if let num = Int(digits), num >= 256 {
+                                    appState.updateCompletionSettings { $0.maxPromptTokens = num }
+                                }
+                            }
+                        Text("tokens")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("最大输出")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        TextField("不限制", text: $maxOutputTokensText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 72)
+                            .onChange(of: maxOutputTokensText) { _, val in
+                                let digits = val.filter(\.isNumber)
+                                if digits != val { maxOutputTokensText = digits }
+                                if digits.isEmpty {
+                                    appState.updateCompletionSettings { $0.maxOutputTokens = 0 }
+                                } else if let num = Int(digits) {
+                                    appState.updateCompletionSettings { $0.maxOutputTokens = num }
+                                }
+                            }
+                        Text("tokens（留空或 0 不限制）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            // 左右分栏：左侧风格列表（启用 / 新建 / 复制 / 删除），右侧完整编辑配置
+            HSplitView {
+                VStack(spacing: 0) {
+                    List(selection: $editingStyleID) {
+                        ForEach(appState.completionSettings.styles) { style in
+                            HStack(spacing: 6) {
+                                Image(systemName: style.id == appState.completionSettings.activeStyle.id ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(style.id == appState.completionSettings.activeStyle.id ? Color.accentColor : .secondary)
+                                    .onTapGesture {
+                                        appState.selectCompletionStyle(style.id)
+                                    }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(style.name)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .lineLimit(1)
+                                    Text("≤\(style.maxCharacters)字 · \(style.useVaultMemory ? "融合随记" : "仅当前文")")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .tag(style.id)
+                        }
+                    }
+                    .listStyle(.sidebar)
+
+                    Divider()
+
+                    HStack(spacing: 6) {
+                        Button {
+                            let newStyle = CompletionStyleProfile(
+                                name: "自定义风格 \(appState.completionSettings.styles.count + 1)",
+                                summary: "自定义补全风格",
+                                systemInstruction: "顺着用户正在写的观点，用简洁、具体的语言自然续写当前句子或下一要点。",
+                                maxCharacters: 55,
+                                temperature: 0.3,
+                                useVaultMemory: true,
+                                isBuiltIn: false
+                            )
+                            appState.upsertCompletionStyle(newStyle)
+                            editingStyleID = newStyle.id
+                        } label: {
+                            Label("新建", systemImage: "plus")
+                                .font(.system(size: 11.5))
+                        }
+                        .buttonStyle(.borderless)
+
+                        Button {
+                            if let current = selectedEditingStyle {
+                                let copy = CompletionStyleProfile(
+                                    name: "\(current.name) 副本",
+                                    summary: current.summary,
+                                    systemInstruction: current.systemInstruction,
+                                    maxCharacters: current.maxCharacters,
+                                    temperature: current.temperature,
+                                    useVaultMemory: current.useVaultMemory,
+                                    isBuiltIn: false
+                                )
+                                appState.upsertCompletionStyle(copy)
+                                editingStyleID = copy.id
+                            }
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("复制当前选中风格")
+
+                        Spacer()
+
+                        Button {
+                            if let current = selectedEditingStyle, appState.completionSettings.styles.count > 1 {
+                                appState.deleteCompletionStyle(current.id)
+                                editingStyleID = appState.completionSettings.activeStyle.id
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(appState.completionSettings.styles.count <= 1)
+                        .help("删除选中风格")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                }
+                .frame(minWidth: 185, maxWidth: 215)
+
+                // 右侧风格属性编辑表单
+                if let style = selectedEditingStyle {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack {
+                                Text(style.name)
+                                    .font(.system(size: 14, weight: .semibold))
+                                if style.id == appState.completionSettings.activeStyle.id {
+                                    Text("当前生效")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.12), in: Capsule())
+                                } else {
+                                    Button("设为当前风格") {
+                                        appState.selectCompletionStyle(style.id)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                Spacer()
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("风格名称")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("例如：技术博客 / 英文润色 / 批判反问", text: styleBinding(style, keyPath: \.name))
+                                    .textFieldStyle(.roundedBorder)
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("一句话简介")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("说明该风格适合什么写作场景", text: styleBinding(style, keyPath: \.summary))
+                                    .textFieldStyle(.roundedBorder)
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("补全指令（Prompt）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextEditor(text: styleBinding(style, keyPath: \.systemInstruction))
+                                    .font(.system(size: 12.5))
+                                    .frame(minHeight: 92)
+                                    .padding(6)
+                                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                                    )
+                            }
+
+                            HStack(spacing: 16) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("单次最大补全字数：\(style.maxCharacters) 字")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Slider(
+                                        value: Binding(
+                                            get: { Double(style.maxCharacters) },
+                                            set: { val in updateStyle(style.id) { $0.maxCharacters = Int(val) } }
+                                        ),
+                                        in: 20...300,
+                                        step: 5
+                                    )
+                                }
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(String(format: "发散度（Temperature）：%.2f", style.temperature))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Slider(
+                                        value: Binding(
+                                            get: { style.temperature },
+                                            set: { val in updateStyle(style.id) { $0.temperature = val } }
+                                        ),
+                                        in: 0.05...0.85,
+                                        step: 0.05
+                                    )
+                                }
+                            }
+
+                            Toggle("结合本地历史随记与已有笔记标题（Harness 记忆增强）", isOn: Binding(
+                                get: { style.useVaultMemory },
+                                set: { val in updateStyle(style.id) { $0.useVaultMemory = val } }
+                            ))
+                            .font(.system(size: 12))
+
+                            Text("配置自动保存在 Vault 的 policy/completion_styles.json，支持跨设备纯文本同步与外部编辑。")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(18)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+    }
+
+    private var selectedEditingStyle: CompletionStyleProfile? {
+        appState.completionSettings.styles.first(where: { $0.id == editingStyleID })
+            ?? appState.completionSettings.activeStyle
+    }
+
+    private func styleBinding<T>(_ style: CompletionStyleProfile, keyPath: WritableKeyPath<CompletionStyleProfile, T>) -> Binding<T> {
+        Binding(
+            get: {
+                (appState.completionSettings.styles.first(where: { $0.id == style.id }) ?? style)[keyPath: keyPath]
+            },
+            set: { newVal in
+                updateStyle(style.id) { $0[keyPath: keyPath] = newVal }
+            }
+        )
+    }
+
+    private func updateStyle(_ id: String, mutate: (inout CompletionStyleProfile) -> Void) {
+        appState.updateCompletionSettings { settings in
+            if let idx = settings.styles.firstIndex(where: { $0.id == id }) {
+                mutate(&settings.styles[idx])
+            }
+        }
+    }
+
+    private func syncTokenInputFields() {
+        maxPromptTokensText = "\(appState.completionSettings.maxPromptTokens)"
+        maxOutputTokensText = appState.completionSettings.maxOutputTokens > 0
+            ? "\(appState.completionSettings.maxOutputTokens)"
+            : ""
+    }
+
+    // MARK: - 3. 语义向量检索配置
 
     private var embeddingsTab: some View {
         Form {

@@ -1,4 +1,5 @@
 import AppKit
+import HarnessCore
 import SwiftUI
 
 /// 编辑器指令控制器：让 SwiftUI 悬浮菜单（/ 斜杠命令、[[ 引用补全、# 标签补全、选中格式条、大纲跳转）直接操作底层 NSTextView
@@ -44,6 +45,7 @@ struct MarkdownEditorView: View {
     var isEditable: Bool = true
     var autoFocus: Bool = false
     var preferences: EditorPreferences = EditorPreferences()
+    var completionSettings: CompletionSettings = .default
     var topVerticalInset: CGFloat = 36
     var wikiLinkSuggestions: [(title: String, subtitle: String, isAnchor: Bool)] = []
     var tagSuggestions: [String] = []
@@ -54,6 +56,7 @@ struct MarkdownEditorView: View {
     var onSelectionStatsChange: ((Int) -> Void)? = nil
     var onOpenWikiLink: ((String) -> Void)? = nil
     var onCloseOutline: (() -> Void)? = nil
+    var onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool) async -> String?)? = nil
 
     @StateObject private var controller = MarkdownEditorController()
     @State private var slashState: SlashTriggerState?
@@ -140,12 +143,14 @@ struct MarkdownEditorView: View {
                             isEditable: isEditable,
                             autoFocus: autoFocus,
                             preferences: preferences,
+                            completionSettings: completionSettings,
                             topVerticalInset: topVerticalInset,
                             controller: controller,
                             isFloatingPickerActive: hasActiveFloatingPicker,
                             onCommandEnter: onCommandEnter,
                             onImageDataReceived: onImageDataReceived,
                             onOpenWikiLink: onOpenWikiLink,
+                            onRequestInlineCompletion: onRequestInlineCompletion,
                             onSlashStateChange: { newState in
                                 if newState?.query != slashState?.query {
                                     slashSelectedIndex = 0
@@ -333,12 +338,14 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
     let isEditable: Bool
     let autoFocus: Bool
     let preferences: EditorPreferences
+    let completionSettings: CompletionSettings
     let topVerticalInset: CGFloat
     let controller: MarkdownEditorController
     let isFloatingPickerActive: Bool
     let onCommandEnter: (() -> Void)?
     let onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)?
     let onOpenWikiLink: ((String) -> Void)?
+    let onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool) async -> String?)?
     let onSlashStateChange: (SlashTriggerState?) -> Void
     let onCompletionStateChange: (InlineCompletionState?) -> Void
     let onPickerNavigate: (Int) -> Void
@@ -481,6 +488,10 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             guard let coordinator, let textView else { return }
             coordinator.syncAfterCompositionEnded(in: textView)
         }
+        textView.onRequestManualCompletion = { [weak coordinator, weak textView] in
+            guard let coordinator, let textView else { return }
+            coordinator.triggerInlineCompletion(in: textView, manual: true)
+        }
     }
 
     @MainActor
@@ -488,6 +499,8 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         var parent: MarkdownTextViewRepresentable
         private var lastActiveLineRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private var lastActiveParagraphRange: NSRange = NSRange(location: NSNotFound, length: 0)
+        private var completionTask: Task<Void, Never>?
+        private var lastCommittedString: String = ""
 
         init(_ parent: MarkdownTextViewRepresentable) {
             self.parent = parent
@@ -505,8 +518,12 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? HarnessTextView else { return }
-            // 中文输入法正在组词时：不回写 SwiftUI、不重刷排版、不触发任何 SwiftUI 状态更新
-            guard !textView.hasMarkedText() else { return }
+            // 中文输入法正在组词时：立即静默并清除幽灵字，绝不打断拼音下划线
+            if textView.hasMarkedText() {
+                completionTask?.cancel()
+                textView.clearGhostText()
+                return
+            }
             syncCommittedText(in: textView)
         }
 
@@ -518,7 +535,37 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         }
 
         private func syncCommittedText(in textView: HarnessTextView) {
-            parent.text = textView.string
+            let newString = textView.string
+            let previousString = lastCommittedString
+            lastCommittedString = newString
+
+            // 若用户刚刚键入的字符恰好与当前幽灵字开头一致，则平滑吞并前缀而非闪烁消失
+            if !textView.ghostText.isEmpty,
+               newString.count > previousString.count,
+               textView.selectedRange().length == 0 {
+                let insertedCount = newString.count - previousString.count
+                let selLoc = textView.selectedRange().location
+                if selLoc == textView.ghostAnchorOffset + insertedCount,
+                   let insertedRange = Range(NSRange(location: textView.ghostAnchorOffset, length: insertedCount), in: newString) {
+                    let typed = String(newString[insertedRange])
+                    if textView.ghostText.hasPrefix(typed) {
+                        let remaining = String(textView.ghostText.dropFirst(typed.count))
+                        if remaining.isEmpty {
+                            textView.clearGhostText()
+                        } else {
+                            textView.setGhostText(remaining, atOffset: selLoc)
+                        }
+                    } else {
+                        textView.clearGhostText()
+                    }
+                } else {
+                    textView.clearGhostText()
+                }
+            } else {
+                textView.clearGhostText()
+            }
+
+            parent.text = newString
             LiveMarkdownStyler.apply(to: textView, preferences: parent.preferences)
             recordActiveRanges(in: textView)
             textView.needsDisplay = true
@@ -526,20 +573,37 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             parent.onCaretOffsetChange(textView.selectedRange().location)
 
             let slashTriggered = evaluateSlashTrigger(in: textView)
+            let hasCompletionPopup: Bool
             if !slashTriggered {
-                evaluateInlineCompletion(in: textView)
+                hasCompletionPopup = evaluateInlineCompletion(in: textView)
             } else {
                 parent.onCompletionStateChange(nil)
+                hasCompletionPopup = false
             }
             parent.onSelectionBubbleChange(nil)
+
+            // 调度防抖自动幽灵字补全
+            if !slashTriggered && !hasCompletionPopup && textView.ghostText.isEmpty {
+                scheduleAutoInlineCompletion(in: textView)
+            } else if slashTriggered || hasCompletionPopup {
+                completionTask?.cancel()
+                textView.clearGhostText()
+            }
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? HarnessTextView else { return }
-            // 关键：IME 组词期间移动拼音内光标绝不触发 SwiftUI @State 更新（否则会触发 updateNSView 打断输入法）
-            guard !textView.hasMarkedText() else { return }
+            // 关键：IME 组词期间绝不触发 SwiftUI @State 更新或幽灵字
+            if textView.hasMarkedText() {
+                completionTask?.cancel()
+                textView.clearGhostText()
+                return
+            }
 
             let sel = textView.selectedRange()
+            if !textView.ghostText.isEmpty && (sel.length > 0 || sel.location != textView.ghostAnchorOffset) {
+                textView.clearGhostText()
+            }
             parent.onCaretOffsetChange(sel.location)
 
             // 当开启按行隐藏语法或段落专注模式，且光标切换到新行/新段时重刷样式
@@ -564,11 +628,90 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
 
             let slashTriggered = evaluateSlashTrigger(in: textView)
             if !slashTriggered {
-                evaluateInlineCompletion(in: textView)
+                _ = evaluateInlineCompletion(in: textView)
             } else {
                 parent.onCompletionStateChange(nil)
             }
             evaluateSelectionBubble(in: textView)
+        }
+
+        private func scheduleAutoInlineCompletion(in textView: HarnessTextView) {
+            completionTask?.cancel()
+            guard let delayMs = parent.completionSettings.effectiveAutoDelayMilliseconds,
+                  parent.onRequestInlineCompletion != nil,
+                  textView.isEditable,
+                  !textView.hasMarkedText(),
+                  !parent.isFloatingPickerActive else { return }
+
+            let sel = textView.selectedRange()
+            guard sel.length == 0 else { return }
+            let ns = textView.string as NSString
+            guard sel.location > 0, sel.location <= ns.length else { return }
+
+            // 自动/停顿触发防打扰：光标紧后方若是字母/数字/汉字（处于单词中间）时不自动触发；行尾或空格/标点前可触发
+            if sel.location < ns.length {
+                let nextRange = ns.rangeOfComposedCharacterSequence(at: sel.location)
+                let nextStr = ns.substring(with: nextRange)
+                if let firstScalar = nextStr.unicodeScalars.first,
+                   InlineCompletionEngine.isWordContinuationScalar(firstScalar) {
+                    return
+                }
+            }
+
+            let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+            let beforeCaretOnLine = ns.substring(with: NSRange(location: lineRange.location, length: sel.location - lineRange.location))
+            let trimmedLine = beforeCaretOnLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmedLine.count >= 4, !trimmedLine.hasPrefix("```") else { return }
+
+            completionTask = Task { [weak self, weak textView] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self, let textView else { return }
+                self.triggerInlineCompletion(in: textView, manual: false)
+            }
+        }
+
+        func triggerInlineCompletion(in textView: HarnessTextView, manual: Bool) {
+            completionTask?.cancel()
+            guard let requestFn = parent.onRequestInlineCompletion,
+                  textView.isEditable,
+                  !textView.hasMarkedText(),
+                  !parent.isFloatingPickerActive else { return }
+
+            let sel = textView.selectedRange()
+            guard sel.length == 0 else { return }
+            let fullText = textView.string
+            let ns = fullText as NSString
+            guard sel.location <= ns.length else { return }
+
+            let prefix = ns.substring(to: sel.location)
+            let suffix = ns.substring(from: sel.location)
+            guard !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+            let capturedOffset = sel.location
+            let capturedText = fullText
+            if manual {
+                textView.isLoadingGhostText = true
+                textView.ghostAnchorOffset = capturedOffset
+                textView.needsDisplay = true
+            }
+
+            completionTask = Task { [weak textView] in
+                let suggestion = await requestFn(prefix, suffix, manual)
+                await MainActor.run {
+                    guard let textView else { return }
+                    textView.isLoadingGhostText = false
+                    guard !Task.isCancelled,
+                          !textView.hasMarkedText(),
+                          textView.string == capturedText,
+                          textView.selectedRange() == NSRange(location: capturedOffset, length: 0),
+                          let suggestion,
+                          !suggestion.isEmpty else {
+                        textView.needsDisplay = true
+                        return
+                    }
+                    textView.setGhostText(suggestion, atOffset: capturedOffset)
+                }
+            }
         }
 
         private func recordActiveRanges(in textView: HarnessTextView) {
@@ -640,26 +783,27 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             return false
         }
 
-        private func evaluateInlineCompletion(in textView: HarnessTextView) {
+        @discardableResult
+        private func evaluateInlineCompletion(in textView: HarnessTextView) -> Bool {
             guard textView.isEditable, !textView.hasMarkedText() else {
                 parent.onCompletionStateChange(nil)
-                return
+                return false
             }
             let sel = textView.selectedRange()
             guard sel.length == 0 else {
                 parent.onCompletionStateChange(nil)
-                return
+                return false
             }
             let ns = textView.string as NSString
             guard sel.location <= ns.length else {
                 parent.onCompletionStateChange(nil)
-                return
+                return false
             }
             let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
             let prefixLen = sel.location - lineRange.location
             guard prefixLen > 0 else {
                 parent.onCompletionStateChange(nil)
-                return
+                return false
             }
             let beforeCaret = ns.substring(with: NSRange(location: lineRange.location, length: prefixLen))
 
@@ -674,7 +818,7 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                         parent.onCompletionStateChange(
                             InlineCompletionState(kind: .wikiLink, query: query, replaceRange: replaceRange, anchorRect: rect)
                         )
-                        return
+                        return true
                     }
                 }
             }
@@ -684,7 +828,6 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                 let beforeHash = beforeCaret[..<hashIdx]
                 let query = String(beforeCaret[beforeCaret.index(after: hashIdx)...])
                 let validPrefix = beforeHash.isEmpty || beforeHash.last == " " || beforeHash.last == "\t"
-                // 行首单独输入 `#` 时不弹标签（防止干扰 `# 标题`）；空白后输入 `#` 或已键入首字符后立即联想
                 let isHeadingHazard = beforeHash.isEmpty && query.isEmpty
                 if validPrefix && !isHeadingHazard && !query.contains(" ") && !query.contains("\t") && !query.contains("#") && query.count <= 24 {
                     let startOffset = lineRange.location + (String(beforeHash) as NSString).length
@@ -693,12 +836,13 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                         parent.onCompletionStateChange(
                             InlineCompletionState(kind: .tag, query: query, replaceRange: replaceRange, anchorRect: rect)
                         )
-                        return
+                        return true
                     }
                 }
             }
 
             parent.onCompletionStateChange(nil)
+            return false
         }
 
         private func evaluateSelectionBubble(in textView: HarnessTextView) {
@@ -744,6 +888,60 @@ final class HarnessTextView: NSTextView {
     var onPickerCommit: (() -> Void)?
     var onPickerDismiss: (() -> Void)?
     var onCompositionFinished: (() -> Void)?
+    var onRequestManualCompletion: (() -> Void)?
+
+    // 行内幽灵字状态（纯渲染层绘制，绝不写入 NSTextStorage，零 Undo / 自动保存污染）
+    var ghostText: String = ""
+    var ghostAnchorOffset: Int = NSNotFound
+    var isLoadingGhostText: Bool = false
+
+    var hasActiveGhostText: Bool {
+        !ghostText.isEmpty
+            && !hasMarkedText()
+            && selectedRange() == NSRange(location: ghostAnchorOffset, length: 0)
+    }
+
+    func setGhostText(_ text: String, atOffset offset: Int) {
+        ghostText = text
+        ghostAnchorOffset = offset
+        isLoadingGhostText = false
+        needsDisplay = true
+    }
+
+    func clearGhostText() {
+        let had = !ghostText.isEmpty || isLoadingGhostText
+        ghostText = ""
+        ghostAnchorOffset = NSNotFound
+        isLoadingGhostText = false
+        if had {
+            needsDisplay = true
+        }
+    }
+
+    func acceptFullGhostText() {
+        guard hasActiveGhostText else { return }
+        let accepted = ghostText
+        let sel = selectedRange()
+        clearGhostText()
+        replaceTextWithUndo(in: sel, with: accepted)
+        setSelectedRange(NSRange(location: sel.location + (accepted as NSString).length, length: 0))
+    }
+
+    func acceptNextGhostClause() {
+        guard hasActiveGhostText else { return }
+        let (chunk, remaining) = InlineCompletionEngine.nextClauseChunk(in: ghostText)
+        guard !chunk.isEmpty else { return }
+        let sel = selectedRange()
+        if remaining.isEmpty {
+            clearGhostText()
+        } else {
+            ghostText = remaining
+            ghostAnchorOffset = sel.location + (chunk as NSString).length
+        }
+        replaceTextWithUndo(in: sel, with: chunk)
+        setSelectedRange(NSRange(location: sel.location + (chunk as NSString).length, length: 0))
+        needsDisplay = true
+    }
 
     override func unmarkText() {
         super.unmarkText()
@@ -892,7 +1090,193 @@ final class HarnessTextView: NSTextView {
                 y: textContainerInset.height
             )
             placeholderText.draw(at: origin, withAttributes: attrs)
+        } else if isEditable && !hasMarkedText() {
+            drawInlineGhostTextIfNeeded()
         }
+    }
+
+    private func drawInlineGhostTextIfNeeded() {
+        guard let layoutManager, let textContainer else { return }
+        let sel = selectedRange()
+        guard sel.length == 0, sel.location == ghostAnchorOffset else { return }
+
+        let caretPos = caretDrawingGeometry(at: sel.location, layoutManager: layoutManager, textContainer: textContainer)
+        let baseFont = LiveMarkdownStyler.makeBaseFont(
+            family: preferences.fontFamily,
+            size: CGFloat(preferences.fontSize),
+            weight: .regular
+        )
+
+        // 手动 ⌥Tab 请求中时显示极轻的「…」脉冲提示
+        if isLoadingGhostText && ghostText.isEmpty {
+            let loadingAttrs: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: NSColor.tertiaryLabelColor.withAlphaComponent(0.65)
+            ]
+            (" …" as NSString).draw(at: NSPoint(x: caretPos.x, y: caretPos.y), withAttributes: loadingAttrs)
+            return
+        }
+
+        guard !ghostText.isEmpty else { return }
+
+        let ghostAttrs: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: NSColor.placeholderTextColor.withAlphaComponent(0.75)
+        ]
+
+        let paperRight = textContainerOrigin.x + textContainer.containerSize.width - 8
+        let availWidth = max(40, paperRight - caretPos.x)
+        let hasNewline = ghostText.contains("\n")
+        let singleLineSize = (ghostText as NSString).size(withAttributes: ghostAttrs)
+
+        // 1) 单行且剩余宽度足够 -> 直接在光标右侧行内渲染（纯粹 Cursor Tab 观感）
+        if !hasNewline && singleLineSize.width <= availWidth - 38 {
+            (ghostText as NSString).draw(at: NSPoint(x: caretPos.x, y: caretPos.y), withAttributes: ghostAttrs)
+            drawGhostTabPill(
+                label: "Tab",
+                atX: caretPos.x + singleLineSize.width + 6,
+                lineTopY: caretPos.y,
+                lineHeight: caretPos.lineHeight
+            )
+            return
+        }
+
+        // 2) 长句/多行且光标下方无正文（文档末尾）-> 纯行内流式续写，绝不弹卡片
+        let nsAll = string as NSString
+        let curLine = nsAll.lineRange(for: NSRange(location: min(sel.location, nsAll.length), length: 0))
+        let afterLineStart = NSMaxRange(curLine)
+        let hasFollowingText = afterLineStart < nsAll.length
+            && !nsAll.substring(from: afterLineStart).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if !hasFollowingText {
+            let leftX = textContainerOrigin.x + textContainer.lineFragmentPadding
+            let flowWidth = max(120, paperRight - leftX)
+            let flowPara = NSMutableParagraphStyle()
+            flowPara.firstLineHeadIndent = max(0, caretPos.x - leftX)
+            flowPara.minimumLineHeight = caretPos.lineHeight
+            flowPara.maximumLineHeight = caretPos.lineHeight
+            flowPara.lineBreakMode = .byWordWrapping
+            var flowAttrs = ghostAttrs
+            flowAttrs[.paragraphStyle] = flowPara
+            let flowText = ghostText.trimmingCharacters(in: CharacterSet.newlines) as NSString
+            flowText.draw(
+                with: NSRect(x: leftX, y: caretPos.y, width: flowWidth, height: 400),
+                options: [.usesLineFragmentOrigin],
+                attributes: flowAttrs
+            )
+            return
+        }
+
+        // 3) 文档中间补写（下方有正文）-> 绝不弹浮层卡片，行内单行折叠显示，按 Tab 接受全部、⌘→ 逐句接受
+        let rawLines = ghostText
+            .trimmingCharacters(in: CharacterSet.newlines)
+            .components(separatedBy: "\n")
+        let firstLine = rawLines.first ?? ""
+        let extraLines = max(0, rawLines.count - 1)
+        let pillLabel = extraLines > 0 ? "+\(extraLines)行 Tab" : "Tab"
+        let pillReserve = ghostTabPillSize(for: pillLabel).width + 10
+        let maxInlineWidth = max(0, availWidth - pillReserve)
+
+        let inlinePreview = truncateGhostLine(
+            firstLine,
+            forceEllipsis: extraLines > 0,
+            maxWidth: maxInlineWidth,
+            attributes: ghostAttrs
+        )
+        let previewWidth = (inlinePreview as NSString).size(withAttributes: ghostAttrs).width
+        if !inlinePreview.isEmpty {
+            (inlinePreview as NSString).draw(at: NSPoint(x: caretPos.x, y: caretPos.y), withAttributes: ghostAttrs)
+        }
+        drawGhostTabPill(
+            label: pillLabel,
+            atX: caretPos.x + previewWidth + (inlinePreview.isEmpty ? 4 : 6),
+            lineTopY: caretPos.y,
+            lineHeight: caretPos.lineHeight
+        )
+    }
+
+    private func ghostTabPillSize(for label: String) -> NSSize {
+        let badgeFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .medium)
+        let bSize = (label as NSString).size(withAttributes: [.font: badgeFont])
+        return NSSize(width: bSize.width + 8, height: bSize.height + 4)
+    }
+
+    private func drawGhostTabPill(label: String, atX x: CGFloat, lineTopY: CGFloat, lineHeight: CGFloat) {
+        let badgeFont = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .medium)
+        let badgeAttrs: [NSAttributedString.Key: Any] = [
+            .font: badgeFont,
+            .foregroundColor: NSColor.tertiaryLabelColor
+        ]
+        let pillSize = ghostTabPillSize(for: label)
+        let pillRect = NSRect(
+            x: x,
+            y: lineTopY + max(1, (lineHeight - pillSize.height) / 2),
+            width: pillSize.width,
+            height: pillSize.height
+        )
+        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4).fill()
+        (label as NSString).draw(at: NSPoint(x: pillRect.minX + 4, y: pillRect.minY + 2), withAttributes: badgeAttrs)
+    }
+
+    private func truncateGhostLine(
+        _ line: String,
+        forceEllipsis: Bool,
+        maxWidth: CGFloat,
+        attributes: [NSAttributedString.Key: Any]
+    ) -> String {
+        guard maxWidth > 16 else { return "" }
+        let full = forceEllipsis ? "\(line)…" : line
+        if (full as NSString).size(withAttributes: attributes).width <= maxWidth {
+            return full
+        }
+        var endIdx = line.endIndex
+        while endIdx > line.startIndex {
+            endIdx = line.index(before: endIdx)
+            let candidate = "\(line[..<endIdx])…"
+            if (candidate as NSString).size(withAttributes: attributes).width <= maxWidth {
+                return candidate
+            }
+        }
+        return "…"
+    }
+
+    private func caretDrawingGeometry(
+        at offset: Int,
+        layoutManager: NSLayoutManager,
+        textContainer: NSTextContainer
+    ) -> (x: CGFloat, y: CGFloat, lineHeight: CGFloat, lineBottomY: CGFloat) {
+        let ns = string as NSString
+        let defaultH = CGFloat(preferences.fontSize) + 6
+
+        if offset > 0 && offset <= ns.length {
+            let prevChar = ns.substring(with: NSRange(location: offset - 1, length: 1))
+            if prevChar != "\n" {
+                let glyphIdx = layoutManager.glyphIndexForCharacter(at: offset - 1)
+                let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIdx, length: 1), in: textContainer)
+                let lineRect = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+                let x = textContainerOrigin.x + glyphRect.maxX
+                let y = textContainerOrigin.y + lineRect.minY
+                return (x, y, lineRect.height, y + lineRect.height)
+            }
+        }
+
+        if offset == ns.length {
+            let extra = layoutManager.extraLineFragmentRect
+            if extra.height > 0 {
+                let x = textContainerOrigin.x + textContainer.lineFragmentPadding
+                let y = textContainerOrigin.y + extra.minY
+                return (x, y, extra.height, y + extra.height)
+            }
+        }
+
+        let safeIdx = min(max(0, offset), max(0, ns.length - 1))
+        let glyphIdx = layoutManager.glyphIndexForCharacter(at: safeIdx)
+        let r = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIdx, length: 0), in: textContainer)
+        let x = textContainerOrigin.x + r.minX
+        let y = textContainerOrigin.y + r.minY
+        let h = r.height > 0 ? r.height : defaultH
+        return (x, y, h, y + h)
     }
 
     // MARK: - 坐标换算（给 SwiftUI 浮窗精确定位）
@@ -1021,6 +1405,28 @@ final class HarnessTextView: NSTextView {
                 return
             default:
                 break
+            }
+        }
+
+        // 1.5 行内幽灵字快捷键（⌥Tab 手动触发 · Tab 接受全部 · ⌘→ 逐句接受 · Esc 忽略）
+        if isEditable && !hasMarkedText() {
+            if event.keyCode == 48 && flags == .option {
+                onRequestManualCompletion?()
+                return
+            }
+            if hasActiveGhostText {
+                if event.keyCode == 48 && flags.isEmpty {
+                    acceptFullGhostText()
+                    return
+                }
+                if event.keyCode == 124 && flags == .command {
+                    acceptNextGhostClause()
+                    return
+                }
+                if event.keyCode == 53 && flags.isEmpty {
+                    clearGhostText()
+                    return
+                }
             }
         }
 

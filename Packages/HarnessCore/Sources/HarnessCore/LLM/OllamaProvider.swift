@@ -1,7 +1,7 @@
 import Foundation
 
 /// 纯 Swift URLSession 流式接入本地 Ollama 服务（默认 http://127.0.0.1:11434）
-public struct OllamaProvider: LLMProvider, EmbeddingProvider, Sendable {
+public struct OllamaProvider: FIMCompletionProvider, EmbeddingProvider, Sendable {
     public let baseURL: URL
     public let providerName: String = "Ollama (Local)"
     public let modelName: String
@@ -59,7 +59,7 @@ public struct OllamaProvider: LLMProvider, EmbeddingProvider, Sendable {
             model: options.model,
             messages: messages.map { OllamaChatMessage(role: $0.role.rawValue, content: $0.content) },
             stream: true,
-            options: OllamaChatOptions(temperature: options.temperature)
+            options: OllamaChatOptions(temperature: options.temperature, numPredict: options.maxTokens)
         )
 
         return AsyncThrowingStream { continuation in
@@ -92,6 +92,67 @@ public struct OllamaProvider: LLMProvider, EmbeddingProvider, Sendable {
                         if chunk.done == true {
                             break
                         }
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: LLMProviderError.connectionFailed(error.localizedDescription))
+                }
+            }
+
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    /// 原生 Ollama `/api/generate` FIM 补全接口：直传 prefix + suffix 并显式关闭 think，首字更快、省去聊天提示词开销
+    public func streamFillInMiddle(
+        prefix: String,
+        suffix: String,
+        systemHint: String?,
+        options: LLMRequestOptions
+    ) -> AsyncThrowingStream<String, Error> {
+        let endpoint = baseURL.appendingPathComponent("api/generate")
+        let payload = OllamaGenerateRequest(
+            model: options.model,
+            prompt: prefix,
+            suffix: suffix.isEmpty ? nil : suffix,
+            system: systemHint,
+            stream: true,
+            think: false,
+            options: OllamaChatOptions(temperature: options.temperature, numPredict: options.maxTokens)
+        )
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var request = URLRequest(url: endpoint)
+                    request.httpMethod = "POST"
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    request.httpBody = try JSONEncoder().encode(payload)
+                    request.timeoutInterval = 30
+
+                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                        var body = ""
+                        for try await line in bytes.lines {
+                            body.append(line)
+                        }
+                        throw LLMProviderError.httpError(statusCode: http.statusCode, body: body)
+                    }
+
+                    let decoder = JSONDecoder()
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
+                        let chunk = try decoder.decode(OllamaGenerateStreamChunk.self, from: data)
+                        if let text = chunk.response, !text.isEmpty {
+                            continuation.yield(text)
+                        }
+                        if chunk.done == true { break }
                     }
                     continuation.finish()
                 } catch is CancellationError {
@@ -175,6 +236,27 @@ private struct OllamaChatMessage: Codable {
 
 private struct OllamaChatOptions: Encodable {
     let temperature: Double
+    let numPredict: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case temperature
+        case numPredict = "num_predict"
+    }
+}
+
+private struct OllamaGenerateRequest: Encodable {
+    let model: String
+    let prompt: String
+    let suffix: String?
+    let system: String?
+    let stream: Bool
+    let think: Bool
+    let options: OllamaChatOptions
+}
+
+private struct OllamaGenerateStreamChunk: Decodable {
+    let response: String?
+    let done: Bool?
 }
 
 private struct OllamaChatStreamChunk: Decodable {

@@ -43,7 +43,7 @@ public enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable 
         case .openAI: return "gpt-4.1"
         case .anthropic: return "claude-sonnet-4-5-20250929"
         case .gemini: return "gemini-2.5-flash"
-        case .openAICompatible: return "deepseek-chat"
+        case .openAICompatible: return DeepSeekKeyResolver.resolveModel()
         }
     }
 }
@@ -165,8 +165,12 @@ public struct ModelRouterConfig: Codable, Equatable, Sendable {
             let key = KeychainStore.load(account: ProviderKind.gemini.keychainAccount) ?? ""
             return GeminiProvider(baseURLString: geminiBaseURL, apiKey: key, embeddingModel: geminiEmbeddingModel)
         case .openAICompatible:
-            let key = KeychainStore.load(account: ProviderKind.openAICompatible.keychainAccount) ?? ""
-            return OpenAICompatibleProvider(providerName: "OpenAI 兼容", baseURLString: compatibleBaseURL, apiKey: key, embeddingModel: openAIEmbeddingModel)
+            let keychainKey = KeychainStore.load(account: ProviderKind.openAICompatible.keychainAccount)
+            let resolvedKey = compatibleBaseURL.lowercased().contains("deepseek")
+                ? DeepSeekKeyResolver.resolve(explicitKey: keychainKey)
+                : (keychainKey ?? "")
+            let name = compatibleBaseURL.lowercased().contains("deepseek") ? "DeepSeek" : "OpenAI 兼容"
+            return OpenAICompatibleProvider(providerName: name, baseURLString: compatibleBaseURL, apiKey: resolvedKey, embeddingModel: openAIEmbeddingModel)
         }
     }
 

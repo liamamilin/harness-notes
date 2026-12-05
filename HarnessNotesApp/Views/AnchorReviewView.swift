@@ -8,6 +8,7 @@ import SwiftUI
 /// - 支持导出/复制标准 Markdown 与 Mermaid 图表原生渲染
 struct AnchorReviewView: View {
     @Bindable var appState: AppState
+    @Environment(\.openSettings) private var openSettings
     let anchorID: UUID
 
     enum EditorMode: String, CaseIterable {
@@ -61,10 +62,11 @@ struct AnchorReviewView: View {
                     ZStack(alignment: .bottomTrailing) {
                         MarkdownEditorView(
                             text: $draftContent,
-                            placeholder: "开始编辑受保护笔记…（输入 / 插入 · [[ 引用笔记 · ⌘F 查找 · 自动保存）",
+                            placeholder: "开始编辑受保护笔记…（/ 插入 · [[ 引用 · ⌥Tab 补全 · ⌘F 查找 · 自动保存）",
                             isEditable: true,
                             autoFocus: false,
                             preferences: appState.editorPrefs,
+                            completionSettings: appState.completionSettings,
                             topVerticalInset: 36,
                             wikiLinkSuggestions: appState.wikiLinkSuggestions,
                             tagSuggestions: appState.knownVaultTags,
@@ -100,15 +102,78 @@ struct AnchorReviewView: View {
                             },
                             onCloseOutline: {
                                 appState.updateEditorPrefs { $0.showOutline = false }
+                            },
+                            onRequestInlineCompletion: { prefix, suffix, manual in
+                                await appState.requestInlineCompletion(
+                                    prefix: prefix,
+                                    suffix: suffix,
+                                    documentTitle: anchor.title,
+                                    manualTrigger: manual
+                                )
                             }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(HarnessTheme.paperBackground)
 
-                        // 右下角字数与阅读时间轻统计
+                        // 右下角补全风格快切 + 字数与阅读时间轻统计
                         let totalChars = draftContent.trimmingCharacters(in: .whitespacesAndNewlines).count
                         let readMins = max(1, Int(ceil(Double(totalChars) / 380.0)))
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
+                            Menu {
+                                Section("触发模式") {
+                                    ForEach(CompletionTriggerMode.allCases) { mode in
+                                        Button {
+                                            appState.selectCompletionTriggerMode(mode)
+                                        } label: {
+                                            if mode == appState.completionSettings.triggerMode {
+                                                Label(mode.displayName, systemImage: "checkmark")
+                                            } else {
+                                                Text(mode.displayName)
+                                            }
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Toggle("补全时启用记忆向量检索", isOn: Binding(
+                                    get: { appState.completionSettings.enableVaultMemorySearch },
+                                    set: { val in appState.updateCompletionSettings { $0.enableVaultMemorySearch = val } }
+                                ))
+                                Divider()
+                                Section("切换补全风格") {
+                                    ForEach(appState.completionSettings.styles) { style in
+                                        Button {
+                                            appState.selectCompletionStyle(style.id)
+                                        } label: {
+                                            if style.id == appState.completionSettings.activeStyle.id {
+                                                Label(style.name, systemImage: "checkmark")
+                                            } else {
+                                                Text(style.name)
+                                            }
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button("管理与自定义补全设置…") {
+                                    appState.selectedSettingsTab = .completion
+                                    openSettings()
+                                    NSApp.activate(ignoringOtherApps: true)
+                                }
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "sparkle")
+                                        .font(.system(size: 9.5))
+                                    Text("\(appState.completionSettings.activeStyle.name) · \(appState.completionSettings.triggerMode.shortLabel)")
+                                        .font(.system(size: 11))
+                                }
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Color.primary.opacity(0.04), in: Capsule())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("当前：\(appState.completionSettings.triggerMode.displayName)（\(appState.completionSettings.triggerMode.detailHint)）· ⌥Tab 随时手动触发")
+
                             if selectedCharCount > 0 {
                                 Text("已选 \(selectedCharCount) 字 ·")
                                     .foregroundStyle(.secondary)
