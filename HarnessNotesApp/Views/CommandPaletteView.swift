@@ -73,21 +73,66 @@ struct CommandPaletteView: View {
         }
 
         if trimmedQuery.isEmpty {
-            for doc in matchingAnchors {
-                let pending = appState.pendingHunkCount(forAnchor: doc.id)
-                list.append(
-                    PaletteEntry(
-                        id: "anchor-\(doc.id.uuidString)",
-                        section: "受保护笔记",
-                        icon: "lock.doc",
-                        title: doc.title,
-                        subtitle: pending > 0 ? "\(pending) 处修改建议待审阅" : "受保护笔记",
-                        trailing: pending > 0 ? "\(pending) 建议" : nil
-                    ) {
-                        dismiss()
-                        appState.openAnchorTab(doc)
+            // 第一组固定是「最近写过」：按时间混排最近的受保护笔记与随记，不用先收藏
+            enum RecentItem {
+                case anchor(AnchorDocument)
+                case entry(RawEntry)
+
+                var timestamp: Date {
+                    switch self {
+                    case .anchor(let doc): return doc.updatedAt
+                    case .entry(let entry): return entry.createdAt
                     }
-                )
+                }
+            }
+
+            let mergedRecent: [RecentItem] = (
+                appState.anchors.map { RecentItem.anchor($0) }
+                + appState.entries.prefix(24).map { RecentItem.entry($0) }
+            )
+            .sorted { $0.timestamp > $1.timestamp }
+            .prefix(6)
+            .map { $0 }
+
+            for item in mergedRecent {
+                switch item {
+                case .anchor(let doc):
+                    let pending = appState.pendingHunkCount(forAnchor: doc.id)
+                    let timeLabel = doc.updatedAt.formatted(.relative(presentation: .named))
+                    list.append(
+                        PaletteEntry(
+                            id: "recent-anchor-\(doc.id.uuidString)",
+                            section: "最近写过",
+                            icon: "lock.doc",
+                            title: doc.title,
+                            subtitle: pending > 0 ? "\(timeLabel) · \(pending) 处修改建议待审阅" : "\(timeLabel) · 笔记",
+                            trailing: pending > 0 ? "\(pending) 建议" : "笔记"
+                        ) {
+                            dismiss()
+                            appState.openAnchorTab(doc)
+                        }
+                    )
+                case .entry(let entry):
+                    let firstLine = entry.content
+                        .components(separatedBy: .newlines)
+                        .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }?
+                        .replacingOccurrences(of: "#", with: "")
+                        .trimmingCharacters(in: .whitespaces) ?? String(entry.content.prefix(48))
+                    let timeLabel = entry.createdAt.formatted(.relative(presentation: .named))
+                    list.append(
+                        PaletteEntry(
+                            id: "recent-entry-\(entry.id.uuidString)",
+                            section: "最近写过",
+                            icon: "tray",
+                            title: String(firstLine.prefix(60)),
+                            subtitle: "\(timeLabel) · \(entry.source.displayName)",
+                            trailing: "随记"
+                        ) {
+                            dismiss()
+                            appState.openRawArchiveTab(focusingEntryID: entry.id, entry: entry)
+                        }
+                    )
+                }
             }
         }
 
@@ -111,7 +156,6 @@ struct CommandPaletteView: View {
         }
 
         if !appState.commandPaletteHits.isEmpty {
-            let q = trimmedQuery
             for hit in appState.commandPaletteHits.prefix(5) {
                 list.append(
                     PaletteEntry(
@@ -123,8 +167,7 @@ struct CommandPaletteView: View {
                         trailing: hit.matchKind.badgeLabel
                     ) {
                         dismiss()
-                        appState.openRawArchiveTab()
-                        Task { await appState.performSearch(q) }
+                        appState.openRawArchiveTab(focusingEntryID: hit.entry.id, entry: hit.entry)
                     }
                 )
             }

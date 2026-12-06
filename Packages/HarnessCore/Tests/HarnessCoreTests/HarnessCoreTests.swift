@@ -1081,4 +1081,133 @@ func markdownInlinePatcherCoreBehavior() {
     #expect(richHTML.contains("<br>"))
 }
 
+@Test("TextAuthorshipTracker：AI/粘贴区间追踪、人类插字自动拆分归化与外部 diff 标注")
+func textAuthorshipTrackerCoreBehavior() {
+    var tracker = TextAuthorshipTracker()
+
+    // 1. 人类先打 5 个字 "Hello"，不产生非本人区间
+    tracker.recordEdit(location: 0, replacedLength: 0, replacementLength: 5, source: .human)
+    #expect(tracker.isEmpty)
+
+    // 2. AI 幽灵字在末尾续写 6 个字 " world"
+    tracker.recordEdit(location: 5, replacedLength: 0, replacementLength: 6, source: .ai)
+    #expect(tracker.spans == [AuthorshipSpan(location: 5, length: 6, source: .ai)])
+
+    // 3. 人类在 AI 区间中间（offset 8）插入 3 个字 "big"，AI 区间应自动拆成左右两段，新插的字归化为 human
+    tracker.recordEdit(location: 8, replacedLength: 0, replacementLength: 3, source: .human)
+    #expect(tracker.spans == [
+        AuthorshipSpan(location: 5, length: 3, source: .ai),
+        AuthorshipSpan(location: 11, length: 3, source: .ai)
+    ])
+
+    // 4. 在文末（offset 14）粘贴 4 个字
+    tracker.recordEdit(location: 14, replacedLength: 0, replacementLength: 4, source: .pasted)
+    #expect(tracker.summary() == (aiChars: 6, pastedChars: 4))
+
+    // 5. 外部 diff（模拟 update_current_draft 追加内容）精准标为 .ai
+    let oldText = "第一段文字。"
+    let newText = "第一段文字。\n\nAI 续写的第二段。"
+    var diffTracker = TextAuthorshipTracker()
+    diffTracker.applyDiff(oldText: oldText, newText: newText, source: .ai)
+    #expect(diffTracker.spans.count == 1)
+    #expect(diffTracker.spans[0].source == .ai)
+    #expect(diffTracker.spans[0].location == (oldText as NSString).length)
+
+    // 6. 一键归为本人
+    diffTracker.clearAll()
+    #expect(diffTracker.isEmpty)
+}
+
+@Test("ClipboardClippingFormatter：有 URL 时输出固定形状摘录，纯文本保持原样")
+func testClipboardClippingFormatter() {
+    var comps = DateComponents()
+    comps.year = 2026
+    comps.month = 12
+    comps.day = 6
+    let fixedDate = Calendar(identifier: .gregorian).date(from: comps)!
+
+    // 1. 网页选区 + URL + 标题 -> 固定形状（标题、链接、日期、引用原文）
+    let rich = ClipboardClippingFormatter.format(
+        text: "第一句摘录。\n第二句摘录。",
+        url: "https://example.com/posts/writing",
+        title: "关于写作手感",
+        date: fixedDate
+    )
+    #expect(rich?.isStructuredWebClip == true)
+    #expect(rich?.markdown == """
+    ### 关于写作手感
+    链接：[https://example.com/posts/writing](https://example.com/posts/writing)
+    日期：2026-12-06
+
+    > 第一句摘录。
+    > 第二句摘录。
+    """)
+
+    // 2. 只有 URL（无标题、无摘录正文）-> 用域名作标题，不附加空引用块
+    let urlOnly = ClipboardClippingFormatter.format(
+        text: "https://www.apple.com/macos",
+        url: nil,
+        title: nil,
+        date: fixedDate
+    )
+    #expect(urlOnly?.isStructuredWebClip == true)
+    #expect(urlOnly?.markdown == """
+    ### apple.com
+    链接：[https://www.apple.com/macos](https://www.apple.com/macos)
+    日期：2026-12-06
+    """)
+
+    // 3. 纯文本无 URL -> 原样保留
+    let plain = ClipboardClippingFormatter.format(
+        text: "  今天下午需要复盘产品节奏。 ",
+        url: nil,
+        title: nil,
+        date: fixedDate
+    )
+    #expect(plain?.isStructuredWebClip == false)
+    #expect(plain?.markdown == "今天下午需要复盘产品节奏。")
+
+    // 4. 从 Safari WebArchive plist 中提取页面 URL 与 <title>
+    let htmlPayload = "<html><head><title>WebArchive 标题</title></head><body><p>正文</p></body></html>".data(using: .utf8)!
+    let archivePlist: [String: Any] = [
+        "WebMainResource": [
+            "WebResourceURL": "https://safari.example.com/article",
+            "WebResourceData": htmlPayload
+        ]
+    ]
+    let archiveData = try! PropertyListSerialization.data(fromPropertyList: archivePlist, format: .binary, options: 0)
+    let archiveMeta = ClipboardClippingFormatter.extractMetadataFromWebArchive(archiveData)
+    #expect(archiveMeta.url == "https://safari.example.com/article")
+    #expect(archiveMeta.title == "WebArchive 标题")
+
+    // 5. 从 HTML 片段中提取 og:url 与 og:title，并正确解码 HTML 实体
+    let htmlSnippet = """
+    <meta property="og:url" content="https://blog.example.com/notes?a=1&amp;b=2">
+    <meta property="og:title" content="Swift &amp; SwiftUI &#39;手感&#x27; &mdash; 指南">
+    <p>划选的一段话</p>
+    """
+    let htmlMeta = ClipboardClippingFormatter.extractMetadataFromHTML(htmlSnippet)
+    #expect(htmlMeta.url == "https://blog.example.com/notes?a=1&b=2")
+    #expect(htmlMeta.title == "Swift & SwiftUI '手感' — 指南")
+}
+
+@Test("WikiLinkParser：识别 [[标题|别名]] 与 [[标题#小节]] 并准确匹配反向链接")
+func testWikiLinkParser() {
+    #expect(WikiLinkParser.targetTitle(from: "产品节奏") == "产品节奏")
+    #expect(WikiLinkParser.targetTitle(from: "产品节奏|今年节奏") == "产品节奏")
+    #expect(WikiLinkParser.targetTitle(from: "产品节奏#第三季度") == "产品节奏")
+    #expect(WikiLinkParser.targetTitle(from: " 产品节奏 # 第三季度 | Q3 计划 ") == "产品节奏")
+
+    let doc = """
+    这里提到 [[产品节奏|今年计划]] 和 [[设计原则#极简]]。
+    """
+    let targets = WikiLinkParser.extractTargetTitles(in: doc)
+    #expect(targets == ["产品节奏", "设计原则"])
+
+    let hitLine = WikiLinkParser.firstMatchingLine(in: doc, targetingTitle: "设计原则")
+    #expect(hitLine == "这里提到 [[产品节奏|今年计划]] 和 [[设计原则#极简]]。")
+    #expect(WikiLinkParser.firstMatchingLine(in: doc, targetingTitle: "不存在的标题") == nil)
+}
+
+
 

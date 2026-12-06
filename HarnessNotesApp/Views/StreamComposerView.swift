@@ -77,6 +77,17 @@ struct StreamComposerView: View {
                         manualTrigger: manual,
                         onPartial: onPartial
                     )
+                },
+                authorshipTracker: appState.authorshipTracker(for: tabID),
+                authorshipRevision: appState.authorshipRevision,
+                onAuthorshipChange: { tracker in
+                    appState.storeAuthorshipTracker(tracker, for: tabID)
+                },
+                shouldSuppressAutoCompletion: {
+                    appState.shouldSuppressAutoInlineCompletion
+                },
+                onGhostActivityChange: { active in
+                    appState.setInlineGhostCompletionActive(active)
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)

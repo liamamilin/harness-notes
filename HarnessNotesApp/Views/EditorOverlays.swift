@@ -512,40 +512,55 @@ struct FloatingOutlineView: View {
                 .padding(12)
                 Spacer()
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(headings) { h in
-                            let isActive = activeHeadingID == h.id
-                            Button {
-                                onSelect(h)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(isActive ? Color.accentColor : Color.primary.opacity(0.18))
-                                        .frame(width: h.level == 1 ? 5 : 3.5, height: h.level == 1 ? 5 : 3.5)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(headings) { h in
+                                let isActive = activeHeadingID == h.id
+                                Button {
+                                    onSelect(h)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(isActive ? Color.accentColor : Color.primary.opacity(0.18))
+                                            .frame(width: h.level == 1 ? 5 : 3.5, height: h.level == 1 ? 5 : 3.5)
 
-                                    Text(h.title)
-                                        .font(.system(size: h.level == 1 ? 12 : 11.5, weight: isActive ? .semibold : (h.level == 1 ? .medium : .regular)))
-                                        .foregroundStyle(isActive ? Color.accentColor : .secondary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
+                                        Text(h.title)
+                                            .font(.system(size: h.level == 1 ? 12 : 11.5, weight: isActive ? .semibold : (h.level == 1 ? .medium : .regular)))
+                                            .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
 
-                                    Spacer(minLength: 0)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.leading, CGFloat((h.level - 1) * 11) + 8)
+                                    .padding(.trailing, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isActive ? Color.accentColor.opacity(0.08) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    )
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.leading, CGFloat((h.level - 1) * 11) + 8)
-                                .padding(.trailing, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    isActive ? Color.accentColor.opacity(0.08) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                )
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .id(h.id)
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 4)
+                    }
+                    .onAppear {
+                        if let activeID = activeHeadingID {
+                            proxy.scrollTo(activeID, anchor: .center)
                         }
                     }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 4)
+                    .onChange(of: activeHeadingID) { _, newID in
+                        if let newID {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                proxy.scrollTo(newID, anchor: .center)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -630,18 +645,68 @@ struct WritingAppearancePopover: View {
                     get: { appState.editorPrefs.hideSyntaxOnInactiveLines },
                     set: { val in appState.updateEditorPrefs { $0.hideSyntaxOnInactiveLines = val } }
                 ))
-                Toggle("段落专注模式（淡化上下文）", isOn: Binding(
-                    get: { appState.editorPrefs.focusMode },
-                    set: { val in appState.updateEditorPrefs { $0.focusMode = val } }
-                ))
-                Toggle("打字机居中滚动", isOn: Binding(
+                HStack(spacing: 8) {
+                    Text("专注淡化")
+                        .font(.system(size: 12))
+                    Spacer()
+                    HStack(spacing: 3) {
+                        ForEach(EditorFocusScope.allCases) { scope in
+                            let active = appState.editorPrefs.focusScope == scope
+                            Button(scope.rawValue) {
+                                appState.updateEditorPrefs { $0.focusScope = scope }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? .primary : .secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                active ? Color.primary.opacity(0.1) : Color.primary.opacity(0.035),
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                        }
+                    }
+                }
+                Toggle("打字机居中滚动（仅打字时）", isOn: Binding(
                     get: { appState.editorPrefs.typewriterMode },
                     set: { val in appState.updateEditorPrefs { $0.typewriterMode = val } }
                 ))
                 Toggle("显示大纲目录 (⌘⇧O)", isOn: Binding(
-                    get: { appState.editorPrefs.showOutline },
-                    set: { val in appState.updateEditorPrefs { $0.showOutline = val } }
+                    get: { appState.editorPrefs.showOutline && !appState.isActiveAnchorSuggestionsRailOpen },
+                    set: { val in appState.setOutlineVisibleConsideringSuggestionsRail(val) }
                 ))
+                Toggle("标注文字来源（AI / 粘贴）", isOn: Binding(
+                    get: { appState.editorPrefs.showAuthorshipHighlights },
+                    set: { val in appState.updateEditorPrefs { $0.showAuthorshipHighlights = val } }
+                ))
+
+                if appState.editorPrefs.showAuthorshipHighlights {
+                    let summary = appState.activeDocumentAuthorshipSummary()
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.purple.opacity(0.65)).frame(width: 6, height: 6)
+                            Text("AI \(summary.aiChars)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.teal.opacity(0.65)).frame(width: 6, height: 6)
+                            Text("粘贴 \(summary.pastedChars)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if summary.aiChars > 0 || summary.pastedChars > 0 {
+                            Button("归为本人") {
+                                appState.clearCurrentDocumentAuthorship()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
             }
             .toggleStyle(.switch)
             .controlSize(.mini)
@@ -912,7 +977,7 @@ struct AmbientRelatedNotesPill: View {
     @State private var showPopover: Bool = false
 
     var body: some View {
-        if !appState.ambientRelatedNotes.isEmpty {
+        if !appState.ambientRelatedNotes.isEmpty && !appState.isInlineGhostCompletionActive {
             Button {
                 showPopover.toggle()
             } label: {
@@ -973,8 +1038,8 @@ struct AmbientRelatedNotesPill: View {
                                     switch item.kind {
                                     case .anchor(let doc):
                                         appState.openAnchorTab(doc)
-                                    case .rawEntry:
-                                        appState.openRawArchiveTab()
+                                    case .rawEntry(let entry):
+                                        appState.openRawArchiveTab(focusingEntryID: entry.id, entry: entry)
                                     }
                                 }
                                 .buttonStyle(.plain)
@@ -1002,7 +1067,7 @@ struct AmbientRelatedNotesPill: View {
                                     case .rawEntry(let entry):
                                         appState.addMention(.rawEntry(id: entry.id, title: item.title))
                                     }
-                                    appState.showAISidePanel = true
+                                    appState.openAISidePanelConsideringSuggestionsRail()
                                 }
                                 .buttonStyle(.plain)
                                 .font(.system(size: 11))
@@ -1015,6 +1080,14 @@ struct AmbientRelatedNotesPill: View {
                 }
                 .padding(14)
                 .frame(width: 340)
+            }
+            .onChange(of: showPopover) { _, isOpen in
+                appState.isAmbientRelatedPopoverOpen = isOpen
+            }
+            .onDisappear {
+                if appState.isAmbientRelatedPopoverOpen {
+                    appState.isAmbientRelatedPopoverOpen = false
+                }
             }
         }
     }

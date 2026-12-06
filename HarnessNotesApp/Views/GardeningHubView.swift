@@ -8,24 +8,61 @@ import SwiftUI
 struct GardeningHubView: View {
     @Bindable var appState: AppState
 
+    @State private var highlightedTopicID: UUID?
+    @State private var highlightClearTask: Task<Void, Never>?
+
     private var activeInsights: [SocraticInsight] {
         appState.socraticInsights.filter { $0.status != .dismissed }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                headerSection
-                insightsSection
-                topicsSection
-                runHistorySection
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 28) {
+                    headerSection
+                    insightsSection
+                    topicsSection
+                    runHistorySection
+                }
+                .padding(.horizontal, 48)
+                .padding(.vertical, 34)
+                .frame(maxWidth: 860, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 48)
-            .padding(.vertical, 34)
-            .frame(maxWidth: 860, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .background(HarnessTheme.paperBackground)
+            .onAppear {
+                scrollToFocusedTopicIfNeeded(using: proxy)
+            }
+            .onChange(of: appState.focusedTopicClusterNonce) { _, _ in
+                scrollToFocusedTopicIfNeeded(using: proxy)
+            }
         }
-        .background(HarnessTheme.paperBackground)
+    }
+
+    private func scrollToFocusedTopicIfNeeded(using proxy: ScrollViewProxy) {
+        guard let targetID = appState.focusedTopicClusterID else { return }
+        highlightedTopicID = targetID
+        highlightClearTask?.cancel()
+        DispatchQueue.main.async {
+            proxy.scrollTo(targetID, anchor: .center)
+        }
+        highlightClearTask = Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
+            try? await Task.sleep(for: .milliseconds(3500))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.35)) {
+                if highlightedTopicID == targetID {
+                    highlightedTopicID = nil
+                }
+            }
+            if appState.focusedTopicClusterID == targetID {
+                appState.focusedTopicClusterID = nil
+            }
+        }
     }
 
     // MARK: - 顶部控制与状态
@@ -139,6 +176,7 @@ struct GardeningHubView: View {
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                     ForEach(appState.topicClusters) { topic in
+                        let isHighlighted = highlightedTopicID == topic.id
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text(topic.title)
@@ -184,11 +222,18 @@ struct GardeningHubView: View {
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, minHeight: 118, alignment: .topLeading)
-                        .background(HarnessTheme.subtleChip, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(
+                            isHighlighted ? Color.accentColor.opacity(0.08) : HarnessTheme.subtleChip,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(HarnessTheme.hairline, lineWidth: 0.8)
+                                .strokeBorder(
+                                    isHighlighted ? Color.accentColor.opacity(0.65) : HarnessTheme.hairline,
+                                    lineWidth: isHighlighted ? 1.5 : 0.8
+                                )
                         )
+                        .id(topic.id)
                     }
                 }
             }

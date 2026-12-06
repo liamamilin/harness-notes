@@ -57,6 +57,15 @@ struct MarkdownEditorView: View {
     var onOpenWikiLink: ((String) -> Void)? = nil
     var onCloseOutline: (() -> Void)? = nil
     var onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool, _ onPartial: @escaping @MainActor (String) -> Void) async -> String?)? = nil
+    var authorshipTracker: TextAuthorshipTracker = TextAuthorshipTracker()
+    var authorshipRevision: Int = 0
+    var onAuthorshipChange: ((TextAuthorshipTracker) -> Void)? = nil
+    var hideAllSyntax: Bool = false
+    var suggestionHighlightRanges: [NSRange] = []
+    var focusedSuggestionRange: NSRange? = nil
+    var scrollToOffsetRequest: (id: Int, offset: Int)? = nil
+    var shouldSuppressAutoCompletion: (() -> Bool)? = nil
+    var onGhostActivityChange: ((Bool) -> Void)? = nil
 
     @StateObject private var controller = MarkdownEditorController()
     @State private var slashState: SlashTriggerState?
@@ -182,7 +191,16 @@ struct MarkdownEditorView: View {
                             },
                             onCaretOffsetChange: { offset in
                                 caretOffset = offset
-                            }
+                            },
+                            authorshipTracker: authorshipTracker,
+                            authorshipRevision: authorshipRevision,
+                            onAuthorshipChange: onAuthorshipChange,
+                            hideAllSyntax: hideAllSyntax,
+                            suggestionHighlightRanges: suggestionHighlightRanges,
+                            focusedSuggestionRange: focusedSuggestionRange,
+                            scrollToOffsetRequest: scrollToOffsetRequest,
+                            shouldSuppressAutoCompletion: shouldSuppressAutoCompletion,
+                            onGhostActivityChange: onGhostActivityChange
                         )
 
                         // 选中悬浮格式与 AI 工具条
@@ -353,6 +371,15 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
     let onPickerDismiss: () -> Void
     let onSelectionBubbleChange: (SelectionBubbleState?) -> Void
     let onCaretOffsetChange: (Int) -> Void
+    let authorshipTracker: TextAuthorshipTracker
+    let authorshipRevision: Int
+    let onAuthorshipChange: ((TextAuthorshipTracker) -> Void)?
+    let hideAllSyntax: Bool
+    let suggestionHighlightRanges: [NSRange]
+    let focusedSuggestionRange: NSRange?
+    let scrollToOffsetRequest: (id: Int, offset: Int)?
+    let shouldSuppressAutoCompletion: (() -> Bool)?
+    let onGhostActivityChange: ((Bool) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -393,9 +420,12 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             .underlineColor: NSColor.labelColor.withAlphaComponent(0.75)
         ]
 
+        let bodyIndent = LiveMarkdownStyler.bodyLeftIndent(forFontSize: preferences.fontSize)
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 7.5
         style.paragraphSpacing = 8
+        style.headIndent = bodyIndent
+        style.firstLineHeadIndent = bodyIndent
         textView.defaultParagraphStyle = style
         textView.typingAttributes = [
             .font: font,
@@ -415,10 +445,25 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         }
 
         wireCallbacks(on: textView, coordinator: context.coordinator)
+        textView.authorshipTracker = authorshipTracker
+        textView.authorshipTracker.clamp(to: (text as NSString).length)
+        textView.onAuthorshipTrackerChange = onAuthorshipChange
+        context.coordinator.lastAuthorshipRevision = authorshipRevision
         controller.textView = textView
 
         textView.string = text
-        LiveMarkdownStyler.apply(to: textView, preferences: preferences)
+        LiveMarkdownStyler.apply(
+            to: textView,
+            preferences: preferences,
+            authorshipSpans: textView.authorshipTracker.spans,
+            hideAllSyntax: hideAllSyntax,
+            suggestionHighlightRanges: suggestionHighlightRanges,
+            focusedSuggestionRange: focusedSuggestionRange
+        )
+        context.coordinator.lastHideAllSyntax = hideAllSyntax
+        context.coordinator.lastSuggestionHighlightRanges = suggestionHighlightRanges
+        context.coordinator.lastFocusedSuggestionRange = focusedSuggestionRange
+        context.coordinator.recordActiveRanges(in: textView)
         scrollView.documentView = textView
 
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -449,20 +494,48 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         }
 
         let prefsChanged = textView.preferences != preferences
+        let authorshipSyncedFromOutside = context.coordinator.lastAuthorshipRevision != authorshipRevision
+        let visualOverlayChanged =
+            context.coordinator.lastHideAllSyntax != hideAllSyntax
+            || context.coordinator.lastSuggestionHighlightRanges != suggestionHighlightRanges
+            || context.coordinator.lastFocusedSuggestionRange != focusedSuggestionRange
         textView.isEditable = isEditable
         textView.placeholderText = placeholder
         textView.topVerticalInset = topVerticalInset
         textView.preferences = preferences
+        textView.onAuthorshipTrackerChange = onAuthorshipChange
+        textView.onGhostActivityChange = onGhostActivityChange
         controller.textView = textView
         wireCallbacks(on: textView, coordinator: context.coordinator)
+
+        if authorshipSyncedFromOutside {
+            context.coordinator.lastAuthorshipRevision = authorshipRevision
+            textView.authorshipTracker = authorshipTracker
+            textView.authorshipTracker.clamp(to: (text as NSString).length)
+        }
 
         if context.coordinator.lastCommittedString != text, textView.string != text {
             let previous = textView.string
             context.coordinator.lastCommittedString = text
             replacePreservingSelection(in: textView, from: previous, to: text)
-            LiveMarkdownStyler.apply(to: textView, preferences: preferences)
+            if !authorshipSyncedFromOutside {
+                textView.authorshipTracker.applyDiff(oldText: previous, newText: text, source: .human)
+                onAuthorshipChange?(textView.authorshipTracker)
+            }
+            LiveMarkdownStyler.apply(
+                to: textView,
+                preferences: preferences,
+                authorshipSpans: textView.authorshipTracker.spans,
+                hideAllSyntax: hideAllSyntax,
+                suggestionHighlightRanges: suggestionHighlightRanges,
+                focusedSuggestionRange: focusedSuggestionRange
+            )
+            context.coordinator.lastHideAllSyntax = hideAllSyntax
+            context.coordinator.lastSuggestionHighlightRanges = suggestionHighlightRanges
+            context.coordinator.lastFocusedSuggestionRange = focusedSuggestionRange
+            context.coordinator.recordActiveRanges(in: textView)
             textView.needsDisplay = true
-        } else if prefsChanged {
+        } else if prefsChanged || authorshipSyncedFromOutside || visualOverlayChanged {
             let font = LiveMarkdownStyler.makeBaseFont(
                 family: preferences.fontFamily,
                 size: CGFloat(preferences.fontSize),
@@ -472,8 +545,25 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             var typing = textView.typingAttributes
             typing[.font] = font
             textView.typingAttributes = typing
-            LiveMarkdownStyler.apply(to: textView, preferences: preferences)
+            LiveMarkdownStyler.apply(
+                to: textView,
+                preferences: preferences,
+                authorshipSpans: textView.authorshipTracker.spans,
+                hideAllSyntax: hideAllSyntax,
+                suggestionHighlightRanges: suggestionHighlightRanges,
+                focusedSuggestionRange: focusedSuggestionRange
+            )
+            context.coordinator.lastHideAllSyntax = hideAllSyntax
+            context.coordinator.lastSuggestionHighlightRanges = suggestionHighlightRanges
+            context.coordinator.lastFocusedSuggestionRange = focusedSuggestionRange
+            context.coordinator.recordActiveRanges(in: textView)
             textView.needsDisplay = true
+        }
+
+        if let req = scrollToOffsetRequest, req.id != context.coordinator.lastScrollRequestID {
+            context.coordinator.lastScrollRequestID = req.id
+            let safeOffset = min(max(0, req.offset), (textView.string as NSString).length)
+            textView.scrollRangeToVisible(NSRange(location: safeOffset, length: 0))
         }
         textView.updateEditorialInsets(forWidth: scrollView.bounds.width, viewportHeight: scrollView.bounds.height)
     }
@@ -542,9 +632,14 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MarkdownTextViewRepresentable
         private var lastActiveLineRange: NSRange = NSRange(location: NSNotFound, length: 0)
-        private var lastActiveParagraphRange: NSRange = NSRange(location: NSNotFound, length: 0)
+        private var lastActiveFocusRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private var completionTask: Task<Void, Never>?
         var lastCommittedString: String = ""
+        var lastAuthorshipRevision: Int = 0
+        var lastHideAllSyntax: Bool = false
+        var lastSuggestionHighlightRanges: [NSRange] = []
+        var lastFocusedSuggestionRange: NSRange? = nil
+        var lastScrollRequestID: Int = -1
         private var lastReportedCaretOffset: Int = -1
         private var isSlashActive: Bool = false
         private var isCompletionActive: Bool = false
@@ -635,7 +730,28 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             }
 
             parent.text = newString
-            LiveMarkdownStyler.apply(to: textView, preferences: parent.preferences)
+            textView.authorshipTracker.clamp(to: nsNew.length)
+            let previousFocusRange = Self.remapRange(
+                lastActiveFocusRange,
+                oldLength: nsPrev.length,
+                newLength: nsNew.length
+            )
+            let incrementalRange = Self.computeIncrementalStyleRange(
+                previous: nsPrev,
+                new: nsNew,
+                lastActiveLine: lastActiveLineRange,
+                currentSelection: textView.selectedRange()
+            )
+            LiveMarkdownStyler.apply(
+                to: textView,
+                preferences: parent.preferences,
+                authorshipSpans: textView.authorshipTracker.spans,
+                hideAllSyntax: parent.hideAllSyntax,
+                suggestionHighlightRanges: parent.suggestionHighlightRanges,
+                focusedSuggestionRange: parent.focusedSuggestionRange,
+                targetRange: incrementalRange,
+                oldActiveFocusRange: previousFocusRange
+            )
             recordActiveRanges(in: textView)
             textView.needsDisplay = true
             textView.centerCaretIfTypewriterMode()
@@ -685,24 +801,55 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                 parent.onCaretOffsetChange(sel.location)
             }
 
-            // 当开启按行隐藏语法或段落专注模式，且光标切换到新行/新段时重刷样式
-            if (parent.preferences.hideSyntaxOnInactiveLines || parent.preferences.focusMode),
+            // 光标移动时的轻量更新：
+            // - 仅专注范围变化（且未跨越需要显隐语法的行）时，只增量改旧/新两段的透明度，绝不全篇重刷
+            // - 跨行且涉及语法符号显隐时，才重刷样式
+            let focusEnabled = parent.preferences.focusScope != .off && !parent.hideAllSyntax
+            if (parent.preferences.hideSyntaxOnInactiveLines || focusEnabled),
                !textView.hasMarkedText() {
                 let ns = textView.string as NSString
                 let safeLoc = min(max(0, sel.location), ns.length)
                 let safeLen = min(max(0, sel.length), ns.length - safeLoc)
                 let safeRange = NSRange(location: safeLoc, length: safeLen)
                 let lineRange = ns.length > 0 ? ns.lineRange(for: safeRange) : NSRange(location: 0, length: 0)
-                let paraRange = ns.length > 0 ? ns.paragraphRange(for: safeRange) : NSRange(location: 0, length: 0)
-                if lineRange != lastActiveLineRange || paraRange != lastActiveParagraphRange {
-                    lastActiveLineRange = lineRange
-                    lastActiveParagraphRange = paraRange
-                    LiveMarkdownStyler.apply(to: textView, preferences: parent.preferences, activeSelection: safeRange)
-                }
-            }
+                let focusRange = focusEnabled
+                    ? LiveMarkdownStyler.activeFocusRange(in: ns, for: safeRange, scope: parent.preferences.focusScope)
+                    : NSRange(location: 0, length: 0)
 
-            if sel.length == 0 {
-                textView.centerCaretIfTypewriterMode()
+                let lineChanged = lineRange != lastActiveLineRange
+                let focusChanged = focusEnabled && focusRange != lastActiveFocusRange
+                let needsSyntaxRefresh: Bool = {
+                    guard parent.preferences.hideSyntaxOnInactiveLines && !parent.hideAllSyntax && lineChanged else {
+                        return false
+                    }
+                    return Self.lineMayContainCollapsibleSyntax(in: ns, range: lastActiveLineRange)
+                        || Self.lineMayContainCollapsibleSyntax(in: ns, range: lineRange)
+                }()
+
+                if needsSyntaxRefresh {
+                    lastActiveLineRange = lineRange
+                    lastActiveFocusRange = focusRange
+                    LiveMarkdownStyler.apply(
+                        to: textView,
+                        preferences: parent.preferences,
+                        activeSelection: safeRange,
+                        authorshipSpans: textView.authorshipTracker.spans,
+                        hideAllSyntax: parent.hideAllSyntax,
+                        suggestionHighlightRanges: parent.suggestionHighlightRanges,
+                        focusedSuggestionRange: parent.focusedSuggestionRange
+                    )
+                } else if focusChanged {
+                    let previousFocus = lastActiveFocusRange
+                    lastActiveLineRange = lineRange
+                    lastActiveFocusRange = focusRange
+                    LiveMarkdownStyler.updateFocusDimmingIncrementally(
+                        in: textView,
+                        oldActiveRange: previousFocus,
+                        newActiveRange: focusRange
+                    )
+                } else if lineChanged {
+                    lastActiveLineRange = lineRange
+                }
             }
 
             let slashTriggered = evaluateSlashTrigger(in: textView)
@@ -745,6 +892,9 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             completionTask = Task { [weak self, weak textView] in
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled, let self, let textView else { return }
+                if self.parent.shouldSuppressAutoCompletion?() == true {
+                    return
+                }
                 self.triggerInlineCompletion(in: textView, manual: false)
             }
         }
@@ -771,6 +921,7 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             if manual {
                 textView.isLoadingGhostText = true
                 textView.ghostAnchorOffset = capturedOffset
+                textView.onGhostActivityChange?(true)
                 textView.needsDisplay = true
             }
 
@@ -792,6 +943,7 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                           textView.selectedRange() == NSRange(location: capturedOffset, length: 0),
                           let suggestion,
                           !suggestion.isEmpty else {
+                        textView.onGhostActivityChange?(!textView.ghostText.isEmpty)
                         textView.needsDisplay = true
                         return
                     }
@@ -800,11 +952,120 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             }
         }
 
-        private func recordActiveRanges(in textView: HarnessTextView) {
+        private static func remapRange(_ range: NSRange, oldLength: Int, newLength: Int) -> NSRange? {
+            guard range.location != NSNotFound, range.length > 0, newLength > 0 else { return nil }
+            let start = min(max(0, range.location), newLength)
+            let end = min(max(start, NSMaxRange(range) + (newLength - oldLength)), newLength)
+            guard end > start else { return nil }
+            return NSRange(location: start, length: end - start)
+        }
+
+        /// 计算本次打字编辑所需的最小局部重排范围（所在段落、拆出的两段或整块围栏代码）。
+        /// 若改动触碰了 ``` 围栏行本身或涉及未闭合围栏，返回 nil 安全回退至全篇重排。
+        private static func computeIncrementalStyleRange(
+            previous nsPrev: NSString,
+            new nsNew: NSString,
+            lastActiveLine: NSRange,
+            currentSelection: NSRange
+        ) -> NSRange? {
+            let oldLen = nsPrev.length
+            let newLen = nsNew.length
+            guard oldLen > 0, newLen > 0 else { return nil }
+
+            // 1. 公共前缀/后缀算出本次改动区间
+            var prefix = 0
+            let minLen = min(oldLen, newLen)
+            while prefix < minLen && nsPrev.character(at: prefix) == nsNew.character(at: prefix) {
+                prefix += 1
+            }
+            var suffix = 0
+            while suffix < (oldLen - prefix) && suffix < (newLen - prefix)
+                && nsPrev.character(at: oldLen - 1 - suffix) == nsNew.character(at: newLen - 1 - suffix) {
+                suffix += 1
+            }
+
+            let removedRange = NSRange(location: prefix, length: oldLen - prefix - suffix)
+            let insertedRange = NSRange(location: prefix, length: newLen - prefix - suffix)
+
+            // 2. 若本次编辑的旧行或新行触碰了 ``` 围栏标记，可能翻转后文所有围栏开闭，直接安全全篇重排
+            let oldTouchedLines = nsPrev.lineRange(for: NSRange(location: min(removedRange.location, oldLen), length: removedRange.length))
+            let newTouchedLines = nsNew.lineRange(for: NSRange(location: min(insertedRange.location, newLen), length: insertedRange.length))
+            if nsPrev.substring(with: oldTouchedLines).contains("```")
+                || nsNew.substring(with: newTouchedLines).contains("```") {
+                return nil
+            }
+
+            // 3. 扩展到完整段落（敲回车拆成两段时自动覆盖上下两段）
+            var dirty = nsNew.paragraphRange(for: NSRange(location: min(insertedRange.location, newLen), length: insertedRange.length))
+
+            // 并入当前光标行，确保新光标行语法显露
+            let safeSelLoc = min(max(0, currentSelection.location), newLen)
+            let safeSelLen = min(max(0, currentSelection.length), newLen - safeSelLoc)
+            let currentLine = nsNew.lineRange(for: NSRange(location: safeSelLoc, length: safeSelLen))
+            dirty = NSUnionRange(dirty, currentLine)
+
+            // 若敲回车等操作离开旧活跃行，并入旧行使其语法及时收起
+            if lastActiveLine.location != NSNotFound, lastActiveLine.location < newLen {
+                let mappedOldLoc = lastActiveLine.location <= prefix
+                    ? lastActiveLine.location
+                    : min(newLen, max(0, lastActiveLine.location + (newLen - oldLen)))
+                let oldLineNow = nsNew.lineRange(for: NSRange(location: min(mappedOldLoc, newLen), length: 0))
+                dirty = NSUnionRange(dirty, oldLineNow)
+            }
+
+            // 4. 轻量扫描围栏代码块边界：若 dirty 落在某个围栏块内，扩展为重排整个围栏块
+            var cursor = 0
+            var openFenceStart: Int? = nil
+            while cursor < newLen {
+                let lineRange = nsNew.lineRange(for: NSRange(location: cursor, length: 0))
+                let trimmed = nsNew.substring(with: lineRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("```") {
+                    if let start = openFenceStart {
+                        let blockRange = NSRange(location: start, length: NSMaxRange(lineRange) - start)
+                        if NSIntersectionRange(dirty, blockRange).length > 0 {
+                            dirty = NSUnionRange(dirty, blockRange)
+                        }
+                        openFenceStart = nil
+                    } else {
+                        openFenceStart = lineRange.location
+                    }
+                }
+                cursor = NSMaxRange(lineRange)
+            }
+
+            // 若存在未闭合围栏且 dirty 位于其后，安全回退全篇重排
+            if let unclosedStart = openFenceStart, NSMaxRange(dirty) > unclosedStart {
+                return nil
+            }
+
+            // 脏区已接近全文时直接走全篇
+            if dirty.length >= (newLen * 3) / 4 {
+                return nil
+            }
+            return dirty
+        }
+
+        private static func lineMayContainCollapsibleSyntax(in ns: NSString, range: NSRange) -> Bool {
+            guard range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= ns.length else {
+                return false
+            }
+            let line = ns.substring(with: range)
+            for scalar in line.unicodeScalars {
+                switch scalar {
+                case "#", ">", "*", "~", "=", "`", "[", "-", "_":
+                    return true
+                default:
+                    continue
+                }
+            }
+            return false
+        }
+
+        func recordActiveRanges(in textView: HarnessTextView) {
             let ns = textView.string as NSString
             guard ns.length > 0 else {
                 lastActiveLineRange = NSRange(location: 0, length: 0)
-                lastActiveParagraphRange = NSRange(location: 0, length: 0)
+                lastActiveFocusRange = NSRange(location: 0, length: 0)
                 return
             }
             let sel = textView.selectedRange()
@@ -812,7 +1073,9 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             let safeLen = min(max(0, sel.length), ns.length - safeLoc)
             let safeRange = NSRange(location: safeLoc, length: safeLen)
             lastActiveLineRange = ns.lineRange(for: safeRange)
-            lastActiveParagraphRange = ns.paragraphRange(for: safeRange)
+            lastActiveFocusRange = parent.preferences.focusScope != .off
+                ? LiveMarkdownStyler.activeFocusRange(in: ns, for: safeRange, scope: parent.preferences.focusScope)
+                : NSRange(location: 0, length: 0)
         }
 
         @discardableResult
@@ -966,6 +1229,9 @@ final class HarnessTextView: NSTextView {
     var placeholderText: String = ""
     var preferences: EditorPreferences = EditorPreferences()
     var topVerticalInset: CGFloat = 36
+    var authorshipTracker: TextAuthorshipTracker = TextAuthorshipTracker()
+    var pendingEditSource: TextAuthorSource?
+    var onAuthorshipTrackerChange: ((TextAuthorshipTracker) -> Void)?
     var onCommandEnter: (() -> Void)?
     var onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)?
     var onOpenWikiLink: ((String) -> Void)?
@@ -975,6 +1241,7 @@ final class HarnessTextView: NSTextView {
     var onPickerDismiss: (() -> Void)?
     var onCompositionFinished: (() -> Void)?
     var onRequestManualCompletion: (() -> Void)?
+    var onGhostActivityChange: ((Bool) -> Void)?
 
     // 行内幽灵字状态（纯渲染层绘制，绝不写入 NSTextStorage，零 Undo / 自动保存污染）
     var ghostText: String = ""
@@ -991,6 +1258,7 @@ final class HarnessTextView: NSTextView {
         ghostText = text
         ghostAnchorOffset = offset
         isLoadingGhostText = false
+        onGhostActivityChange?(!text.isEmpty)
         needsDisplay = true
     }
 
@@ -1000,6 +1268,7 @@ final class HarnessTextView: NSTextView {
         ghostAnchorOffset = NSNotFound
         isLoadingGhostText = false
         if had {
+            onGhostActivityChange?(false)
             needsDisplay = true
         }
     }
@@ -1009,6 +1278,8 @@ final class HarnessTextView: NSTextView {
         let accepted = ghostText
         let sel = selectedRange()
         clearGhostText()
+        pendingEditSource = .ai
+        defer { pendingEditSource = nil }
         replaceTextWithUndo(in: sel, with: accepted)
         setSelectedRange(NSRange(location: sel.location + (accepted as NSString).length, length: 0))
     }
@@ -1036,9 +1307,31 @@ final class HarnessTextView: NSTextView {
             ghostText = remaining
             ghostAnchorOffset = sel.location + (chunk as NSString).length
         }
+        pendingEditSource = .ai
+        defer { pendingEditSource = nil }
         replaceTextWithUndo(in: sel, with: chunk)
         setSelectedRange(NSRange(location: sel.location + (chunk as NSString).length, length: 0))
         needsDisplay = true
+    }
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        let allowed = super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+        guard allowed else {
+            pendingEditSource = nil
+            return false
+        }
+        if !hasMarkedText(), let rep = replacementString {
+            let source = pendingEditSource ?? .human
+            pendingEditSource = nil
+            authorshipTracker.recordEdit(
+                location: affectedCharRange.location,
+                replacedLength: affectedCharRange.length,
+                replacementLength: (rep as NSString).length,
+                source: source
+            )
+            onAuthorshipTrackerChange?(authorshipTracker)
+        }
+        return true
     }
 
     override func unmarkText() {
@@ -1106,8 +1399,17 @@ final class HarnessTextView: NSTextView {
         let clampedY = min(targetY, maxScrollY)
 
         if abs(clipBounds.origin.y - clampedY) > 4 {
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                context.allowsImplicitAnimation = true
+                scrollView.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: clampedY))
+            } completionHandler: { [weak scrollView] in
+                Task { @MainActor in
+                    guard let scrollView else { return }
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            }
         }
     }
 
@@ -1142,6 +1444,7 @@ final class HarnessTextView: NSTextView {
         let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: rect, in: textContainer)
         let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
 
+        let bodyIndent = LiveMarkdownStyler.bodyLeftIndent(forFontSize: preferences.fontSize)
         var cursor = visibleCharRange.location
         let maxEnd = NSMaxRange(visibleCharRange)
 
@@ -1155,7 +1458,12 @@ final class HarnessTextView: NSTextView {
                 var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
                 lineRect.origin.x += origin.x
                 lineRect.origin.y += origin.y
-                let bar = NSRect(x: origin.x + 4, y: lineRect.minY + 3, width: 3, height: max(14, lineRect.height - 8))
+                let bar = NSRect(
+                    x: origin.x + bodyIndent + 4,
+                    y: lineRect.minY + 3,
+                    width: 3,
+                    height: max(14, lineRect.height - 8)
+                )
                 NSColor.controlAccentColor.withAlphaComponent(0.35).setFill()
                 NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
             } else if Self.hrLineRegex.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) != nil {
@@ -1163,7 +1471,12 @@ final class HarnessTextView: NSTextView {
                 var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
                 lineRect.origin.y += origin.y
                 let ruleY = lineRect.midY
-                let ruleRect = NSRect(x: origin.x + 6, y: ruleY, width: max(120, textContainer.containerSize.width - 12), height: 1)
+                let ruleRect = NSRect(
+                    x: origin.x + bodyIndent,
+                    y: ruleY,
+                    width: max(120, textContainer.containerSize.width - bodyIndent - 6),
+                    height: 1
+                )
                 NSColor.separatorColor.withAlphaComponent(0.5).setFill()
                 ruleRect.fill()
             }
@@ -1184,7 +1497,7 @@ final class HarnessTextView: NSTextView {
                 .foregroundColor: NSColor.placeholderTextColor.withAlphaComponent(0.55)
             ]
             let origin = NSPoint(
-                x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 5),
+                x: textContainerInset.width + (textContainer?.lineFragmentPadding ?? 5) + LiveMarkdownStyler.bodyLeftIndent(forFontSize: preferences.fontSize),
                 y: textContainerInset.height
             )
             placeholderText.draw(at: origin, withAttributes: attrs)
@@ -2091,6 +2404,8 @@ final class HarnessTextView: NSTextView {
         if handleImagePasteboard(NSPasteboard.general) {
             return
         }
+        pendingEditSource = .pasted
+        defer { pendingEditSource = nil }
         if isEditable,
            selectedRange().length > 0,
            let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),

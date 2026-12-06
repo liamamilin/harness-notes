@@ -67,15 +67,7 @@ struct HarnessNotesApp: App {
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
                 Button("将剪贴板存入随记") {
-                    if let text = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !text.isEmpty {
-                        Task {
-                            await appState.capture(content: text, source: .clipper)
-                            appState.showToast("已将剪贴板内容存入随记")
-                        }
-                    } else {
-                        appState.showToast("剪贴板中暂无可存入的文本")
-                    }
+                    appState.captureClipboardToRawStream()
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift, .option])
 
@@ -97,7 +89,7 @@ struct HarnessNotesApp: App {
                 .keyboardShortcut("d", modifiers: .command)
 
                 Button("展开/收起右侧 AI 助手") {
-                    appState.showAISidePanel.toggle()
+                    appState.toggleAISidePanelConsideringSuggestionsRail()
                 }
                 .keyboardShortcut("\\", modifiers: .command)
 
@@ -107,7 +99,7 @@ struct HarnessNotesApp: App {
                 .keyboardShortcut("\\", modifiers: [.command, .shift])
 
                 Button("显示/隐藏大纲目录") {
-                    appState.updateEditorPrefs { $0.showOutline.toggle() }
+                    appState.toggleOutlineConsideringSuggestionsRail()
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
 
@@ -155,15 +147,7 @@ struct HarnessNotesApp: App {
                 QuickCaptureController.shared.toggle()
             }
             Button("将剪贴板存入随记") {
-                if let text = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !text.isEmpty {
-                    Task {
-                        await appState.capture(content: text, source: .clipper)
-                        appState.showToast("已将剪贴板内容存入随记")
-                    }
-                } else {
-                    appState.showToast("剪贴板中暂无可存入的文本")
-                }
+                appState.captureClipboardToRawStream()
             }
             Button("打开主窗口") {
                 NSApp.activate(ignoringOtherApps: true)

@@ -1,22 +1,14 @@
 import HarnessCore
 import SwiftUI
 
-/// 受保护笔记纸张 + Nimbalyst 级行内「修改建议」精修 + 笔记版本历史（File History）
-/// - 支持逐条「编辑后再接受（Edit & Accept）」、「拒绝」、全部接受/拒绝
-/// - 支持 ⌥↑ / ⌥↓ 快捷键在多处修改建议之间快速跳转聚焦
-/// - 支持查看历史快照（anchors/.history/）并一键无损回滚
-/// - 支持导出/复制标准 Markdown 与 Mermaid 图表原生渲染
+/// 受保护笔记纸张 + 原文旁侧修改建议（Google Docs 风格） + 笔记版本历史（File History）
+/// - 打开笔记始终留在编辑态，不卸载编辑器、不丢光标
+/// - 有待审建议时在正文对应段落轻高亮，同时在纸张右侧贴出建议卡片（支持逐条接受 / 编辑后再接受 / 拒绝、⌥↑/⌥↓ 跳转）
+/// - 「阅读」在同一张纸张上收起全部 Markdown 语法符号；「分屏预览」收入右上角菜单
 struct AnchorReviewView: View {
     @Bindable var appState: AppState
     @Environment(\.openSettings) private var openSettings
     let anchorID: UUID
-
-    enum EditorMode: String, CaseIterable {
-        case inlineReview = "审阅建议"
-        case livePreview = "阅读"
-        case splitPreview = "分屏"
-        case rawWrite = "编辑"
-    }
 
     enum SaveState {
         case saved
@@ -24,9 +16,13 @@ struct AnchorReviewView: View {
         case saving
     }
 
-    @State private var mode: EditorMode = .rawWrite
+    @State private var isReadingMode: Bool = false
+    @State private var showSplitPreview: Bool = false
+    @State private var showSuggestionsRail: Bool = true
     @State private var draftContent: String = ""
     @State private var focusedHunkIndex: Int = 0
+    @State private var scrollRequestID: Int = 0
+    @State private var scrollTargetOffset: Int? = nil
     @State private var showHistorySheet: Bool = false
     @State private var snapshots: [AnchorSnapshot] = []
     @State private var saveState: SaveState = .saved
@@ -52,39 +48,63 @@ struct AnchorReviewView: View {
         return pendingPairs[idx].hunk.id
     }
 
+    private var hunkRangesByID: [UUID: NSRange] {
+        guard !pendingPairs.isEmpty else { return [:] }
+        let ns = draftContent as NSString
+        var map: [UUID: NSRange] = [:]
+        for pair in pendingPairs {
+            let orig = pair.hunk.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !orig.isEmpty else { continue }
+            let found = ns.range(of: pair.hunk.originalText)
+            if found.location != NSNotFound {
+                map[pair.hunk.id] = found
+            } else {
+                let trimmedFound = ns.range(of: orig)
+                if trimmedFound.location != NSNotFound {
+                    map[pair.hunk.id] = trimmedFound
+                }
+            }
+        }
+        return map
+    }
+
+    private var suggestionHighlightRanges: [NSRange] {
+        pendingPairs.compactMap { hunkRangesByID[$0.hunk.id] }
+    }
+
+    private var focusedSuggestionRange: NSRange? {
+        guard let id = focusedHunkID else { return nil }
+        return hunkRangesByID[id]
+    }
+
+    private var scrollToOffsetRequest: (id: Int, offset: Int)? {
+        guard let offset = scrollTargetOffset else { return nil }
+        return (scrollRequestID, offset)
+    }
+
+    private var isSuggestionsRailVisible: Bool {
+        !pendingPairs.isEmpty && showSuggestionsRail
+    }
+
+    /// 建议栏与大纲共用右侧同一个位置：有待审建议展示时临时让大纲让开，建议栏关掉或处理完后自动回到大纲
+    private var effectiveEditorPrefs: EditorPreferences {
+        var prefs = appState.editorPrefs
+        if isSuggestionsRailVisible {
+            prefs.showOutline = false
+        }
+        return prefs
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let anchor {
                 topStrip(anchor: anchor)
                 Rectangle().fill(HarnessTheme.hairline).frame(height: 1)
 
-                if mode == .inlineReview {
-                    nimbalystInlineDiffSheet
-                } else if mode == .livePreview {
-                    ScrollView {
-                        RenderedMarkdownBlocks(
-                            markdown: draftContent,
-                            resolveAssetURL: { appState.resolveAssetURL(for: $0) },
-                            onToggleTaskLine: { lineIdx in
-                                toggleAnchorTaskCheckbox(atLine: lineIdx)
-                            },
-                            onCopyCode: { code in
-                                appState.copyMarkdownToPasteboard(code)
-                            },
-                            onMarkdownChange: { updated in
-                                draftContent = updated
-                            }
-                        )
-                        .padding(.horizontal, 48)
-                        .padding(.vertical, 32)
-                        .frame(maxWidth: 880, alignment: .leading)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .background(HarnessTheme.paperBackground)
-                } else if mode == .splitPreview {
+                if showSplitPreview {
                     HSplitView {
-                        anchorEditorCanvas(anchor: anchor)
-                            .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                        editorWithSuggestionsArea(anchor: anchor)
+                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
                         ScrollView {
                             RenderedMarkdownBlocks(
                                 markdown: draftContent,
@@ -108,7 +128,7 @@ struct AnchorReviewView: View {
                         .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
                     }
                 } else {
-                    anchorEditorCanvas(anchor: anchor)
+                    editorWithSuggestionsArea(anchor: anchor)
                 }
             }
         }
@@ -118,7 +138,7 @@ struct AnchorReviewView: View {
                 appState: appState,
                 anchorID: anchorID,
                 title: anchor?.title ?? "版本历史",
-                currentContent: mode != .inlineReview ? draftContent : currentMarkdown,
+                currentContent: draftContent,
                 initialSnapshots: snapshots,
                 onRestore: { snap in
                     showHistorySheet = false
@@ -135,10 +155,16 @@ struct AnchorReviewView: View {
                 draftContent = currentMarkdown
                 saveState = .saved
             }
-            mode = pendingPairs.isEmpty ? .rawWrite : .inlineReview
+            // 打开笔记始终留在编辑态；有待审建议时展开侧边建议栏（大纲自动临时让开，不改写用户偏好）
+            isReadingMode = false
+            showSuggestionsRail = !pendingPairs.isEmpty
+            appState.activeSuggestionsRailAnchorID = isSuggestionsRailVisible ? anchorID : nil
             appState.scheduleAmbientRelatedNotesRefresh(for: draftContent, excludingAnchorID: anchorID)
         }
         .onDisappear {
+            if appState.activeSuggestionsRailAnchorID == anchorID {
+                appState.activeSuggestionsRailAnchorID = nil
+            }
             autoSaveTask?.cancel()
             let latest = draftContent
             appState.noteAnchorDraft(anchorID: anchorID, content: latest)
@@ -166,24 +192,211 @@ struct AnchorReviewView: View {
             scheduleAutoSave(content: newValue)
         }
         .onChange(of: currentMarkdown) { _, newValue in
-            // 保存进行中或本地还有新输入时，不用磁盘回流覆盖草稿
+            // 接受修改建议或外部磁盘更新时同步到编辑器，replacePreservingSelection 会保住光标位置
             if saveState == .saved && draftContent != newValue {
                 draftContent = newValue
             }
         }
         .onChange(of: pendingPairs.count) { oldCount, newCount in
             if newCount > oldCount {
-                mode = .inlineReview
+                showSuggestionsRail = true
                 focusedHunkIndex = 0
+                scrollToFocusedHunk()
             } else if newCount > 0 {
                 focusedHunkIndex = min(focusedHunkIndex, newCount - 1)
-            } else if oldCount > 0 && newCount == 0 && mode == .inlineReview {
-                // 审阅完最后一条建议后平滑切回编辑态，直接继续写作
-                withAnimation(.easeOut(duration: 0.15)) {
-                    mode = .rawWrite
+            } else if oldCount > 0 && newCount == 0 {
+                // 处理完最后一条建议后静默收起侧边建议栏，人还在原来的光标处，大纲按原偏好自动回来
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showSuggestionsRail = false
                 }
             }
         }
+        .onChange(of: isSuggestionsRailVisible) { _, visible in
+            if visible {
+                appState.activeSuggestionsRailAnchorID = anchorID
+            } else if appState.activeSuggestionsRailAnchorID == anchorID {
+                appState.activeSuggestionsRailAnchorID = nil
+            }
+        }
+        .onChange(of: appState.dismissSuggestionsRailNonce) { _, _ in
+            if showSuggestionsRail {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showSuggestionsRail = false
+                }
+            }
+        }
+        .onChange(of: appState.editorPrefs.showOutline) { _, isOpen in
+            if isOpen && isSuggestionsRailVisible {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showSuggestionsRail = false
+                }
+            }
+        }
+    }
+
+    // MARK: - 编辑器 + 原文旁侧修改建议栏
+
+    @ViewBuilder
+    private func editorWithSuggestionsArea(anchor: AnchorDocument) -> some View {
+        let provenance = appState.anchorProvenance(for: anchorID)
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                anchorEditorCanvas(anchor: anchor)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if !pendingPairs.isEmpty && showSuggestionsRail {
+                    Rectangle().fill(HarnessTheme.hairline).frame(width: 1)
+                    suggestionsSideRail
+                        .frame(width: 316)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .animation(.easeOut(duration: 0.18), value: showSuggestionsRail && !pendingPairs.isEmpty)
+
+            if !provenance.isEmpty {
+                Rectangle().fill(HarnessTheme.hairline).frame(height: 1)
+                AnchorProvenanceFooter(
+                    provenance: provenance,
+                    onOpenAnchor: { doc in
+                        appState.openAnchorTab(doc)
+                    },
+                    onOpenEntry: { entry in
+                        appState.openRawArchiveTab(focusingEntryID: entry.id, entry: entry)
+                    }
+                )
+            }
+        }
+    }
+
+    private var suggestionsSideRail: some View {
+        let rangeMap = hunkRangesByID
+        return ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.badge.checkmark")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                    Text("修改建议 · \(pendingPairs.count)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            showSuggestionsRail = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("暂时收起建议栏（仍可在顶栏重新打开）")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+
+                Rectangle().fill(HarnessTheme.hairline).frame(height: 1)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(pendingPairs.enumerated()), id: \.element.hunk.id) { idx, pair in
+                            let matchedRange = rangeMap[pair.hunk.id]
+                            let canAccept: Bool = {
+                                switch HunkMatcher.placement(originalText: pair.hunk.originalText, in: draftContent) {
+                                case .replace, .append: return true
+                                case .unmatched: return false
+                                }
+                            }()
+                            let unavailableReason = canAccept ? nil : "原文已改动或出现多次，无法自动合并"
+
+                            NimbalystHunkInlineBlock(
+                                hunk: pair.hunk,
+                                isFocused: focusedHunkID == pair.hunk.id,
+                                canAccept: canAccept,
+                                unavailableReason: unavailableReason,
+                                onAccept: { editedText in
+                                    acceptSingleHunk(
+                                        proposalID: pair.proposal.id,
+                                        hunkID: pair.hunk.id,
+                                        editedText: editedText
+                                    )
+                                },
+                                onReject: {
+                                    Task {
+                                        await appState.rejectHunk(
+                                            proposalID: pair.proposal.id,
+                                            hunkID: pair.hunk.id
+                                        )
+                                    }
+                                }
+                            )
+                            .id(pair.hunk.id)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                focusedHunkIndex = idx
+                                if let r = matchedRange {
+                                    scrollRequestID &+= 1
+                                    scrollTargetOffset = r.location
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+            .background(HarnessTheme.paperBackground)
+            .onChange(of: focusedHunkIndex) { _, _ in
+                if let id = focusedHunkID {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
+    private func acceptSingleHunk(proposalID: UUID, hunkID: UUID, editedText: String?) {
+        Task {
+            if draftContent != currentMarkdown {
+                autoSaveTask?.cancel()
+                let ok = await appState.saveAnchorEdit(anchorID: anchorID, newContent: draftContent, isAutoSave: true)
+                if ok {
+                    saveState = .saved
+                }
+            }
+            await appState.acceptHunk(
+                proposalID: proposalID,
+                hunkID: hunkID,
+                editedProposedText: editedText
+            )
+            if let latest = appState.anchorContents[anchorID], draftContent != latest {
+                draftContent = latest
+                saveState = .saved
+            }
+        }
+    }
+
+    private func acceptAllHunksPreservingCursor() {
+        Task {
+            if draftContent != currentMarkdown {
+                autoSaveTask?.cancel()
+                let ok = await appState.saveAnchorEdit(anchorID: anchorID, newContent: draftContent, isAutoSave: true)
+                if ok {
+                    saveState = .saved
+                }
+            }
+            await appState.acceptAllPendingHunks(forAnchor: anchorID)
+            if let latest = appState.anchorContents[anchorID], draftContent != latest {
+                draftContent = latest
+                saveState = .saved
+            }
+        }
+    }
+
+    private func scrollToFocusedHunk() {
+        guard let id = focusedHunkID, let range = hunkRangesByID[id] else { return }
+        scrollRequestID &+= 1
+        scrollTargetOffset = range.location
     }
 
     // MARK: - 极细顶部控制条
@@ -193,9 +406,9 @@ struct AnchorReviewView: View {
             MarkdownEditorView(
                 text: $draftContent,
                 placeholder: "开始编辑受保护笔记…（/ 插入 · [[ 引用 · ⌥Tab 补全 · ⌘F 查找 · 自动保存）",
-                isEditable: true,
+                isEditable: !isReadingMode,
                 autoFocus: false,
-                preferences: appState.editorPrefs,
+                preferences: effectiveEditorPrefs,
                 completionSettings: appState.completionSettings,
                 topVerticalInset: 36,
                 wikiLinkSuggestions: appState.wikiLinkSuggestions,
@@ -240,6 +453,21 @@ struct AnchorReviewView: View {
                         manualTrigger: manual,
                         onPartial: onPartial
                     )
+                },
+                authorshipTracker: appState.authorshipTracker(for: anchorID),
+                authorshipRevision: appState.authorshipRevision,
+                onAuthorshipChange: { tracker in
+                    appState.storeAuthorshipTracker(tracker, for: anchorID)
+                },
+                hideAllSyntax: isReadingMode,
+                suggestionHighlightRanges: suggestionHighlightRanges,
+                focusedSuggestionRange: focusedSuggestionRange,
+                scrollToOffsetRequest: scrollToOffsetRequest,
+                shouldSuppressAutoCompletion: {
+                    appState.shouldSuppressAutoInlineCompletion
+                },
+                onGhostActivityChange: { active in
+                    appState.setInlineGhostCompletionActive(active)
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -320,7 +548,7 @@ struct AnchorReviewView: View {
             .foregroundStyle(.tertiary)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
-            .padding(.trailing, appState.editorPrefs.showOutline ? 206 : 0)
+            .padding(.trailing, effectiveEditorPrefs.showOutline ? 206 : 0)
         }
     }
 
@@ -354,11 +582,30 @@ struct AnchorReviewView: View {
 
             if !pendingPairs.isEmpty {
                 Text("·").foregroundStyle(.quaternary)
-                Text("\(pendingPairs.count) 处修改建议")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.orange)
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showSuggestionsRail.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 5.5, height: 5.5)
+                        Text("\(pendingPairs.count) 处修改建议")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.orange)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        showSuggestionsRail ? Color.orange.opacity(0.12) : Color.orange.opacity(0.05),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(showSuggestionsRail ? "收起旁侧修改建议" : "展开旁侧修改建议")
 
-                // ⌥↑ / ⌥↓ 逐条跳转控制
+                // ⌥↑ / ⌥↓ 逐条跳转聚焦（编辑器不卸载，直接滚动定位对应段落）
                 HStack(spacing: 2) {
                     Button {
                         jumpHunk(by: -1)
@@ -390,7 +637,7 @@ struct AnchorReviewView: View {
                 }
 
                 Button("全部接受") {
-                    Task { await appState.acceptAllPendingHunks(forAnchor: anchorID) }
+                    acceptAllHunksPreservingCursor()
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .medium))
@@ -406,41 +653,60 @@ struct AnchorReviewView: View {
 
             Spacer()
 
-            // 大纲目录开关 & 版式设置（编辑模式）
-            if mode == .rawWrite {
-                Button {
-                    appState.updateEditorPrefs { $0.showOutline.toggle() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "list.bullet.indent")
-                            .font(.system(size: 11))
-                        Text("大纲")
-                            .font(.system(size: 11.5))
-                    }
-                    .foregroundStyle(appState.editorPrefs.showOutline ? Color.accentColor : .secondary)
+            // 大纲目录开关（与建议栏共用右侧同一位置）& 版式设置
+            Button {
+                appState.toggleOutlineConsideringSuggestionsRail()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "list.bullet.indent")
+                        .font(.system(size: 11))
+                    Text("大纲")
+                        .font(.system(size: 11.5))
                 }
-                .buttonStyle(.plain)
-                .help("显示/隐藏文档大纲目录 (⌘⇧O)")
-
-                Button {
-                    showAppearancePopover.toggle()
-                } label: {
-                    Text("Aa")
-                        .font(.system(size: 11.5, weight: .medium, design: .serif))
-                        .foregroundStyle(showAppearancePopover ? .primary : .secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            showAppearancePopover ? Color.primary.opacity(0.08) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("字体、语法隐藏、专注模式与打字机滚动")
-                .popover(isPresented: $showAppearancePopover, arrowEdge: .bottom) {
-                    WritingAppearancePopover(appState: appState)
-                }
+                .foregroundStyle(effectiveEditorPrefs.showOutline ? Color.accentColor : .secondary)
             }
+            .buttonStyle(.plain)
+            .help("显示/隐藏文档大纲目录 (⌘⇧O)")
+
+            Button {
+                showAppearancePopover.toggle()
+            } label: {
+                Text("Aa")
+                    .font(.system(size: 11.5, weight: .medium, design: .serif))
+                    .foregroundStyle(showAppearancePopover ? .primary : .secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        showAppearancePopover ? Color.primary.opacity(0.08) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("字体、语法隐藏、专注模式与打字机滚动")
+            .popover(isPresented: $showAppearancePopover, arrowEdge: .bottom) {
+                WritingAppearancePopover(appState: appState)
+            }
+
+            // 阅读态开关（同一张纸张收起全部语法符号，不换页）
+            Button {
+                isReadingMode.toggle()
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: isReadingMode ? "pencil" : "book")
+                        .font(.system(size: 10.5))
+                    Text(isReadingMode ? "返回编辑" : "阅读")
+                        .font(.system(size: 11.5))
+                }
+                .foregroundStyle(isReadingMode ? Color.accentColor : .secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(
+                    isReadingMode ? Color.accentColor.opacity(0.1) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .help(isReadingMode ? "恢复编辑并显示光标行语法符号" : "在当前纸张收起全部语法符号，安静阅读")
 
             // 版本历史（File History）
             Button {
@@ -460,52 +726,32 @@ struct AnchorReviewView: View {
             .buttonStyle(.plain)
             .help("查看笔记历史版本并随时回滚")
 
-            // 导出 / 复制 Markdown
+            // 更多菜单：分屏预览、导出与复制（把分屏收进菜单，不再占日常四档）
             Menu {
+                Toggle("分屏渲染预览（含 Mermaid 图表）", isOn: $showSplitPreview)
+                Divider()
                 Button("复制 Markdown") {
-                    appState.copyMarkdownToPasteboard(mode != .inlineReview ? draftContent : currentMarkdown)
+                    appState.copyMarkdownToPasteboard(draftContent)
                 }
                 Button("复制为富文本（飞书/邮件友好）") {
-                    appState.copyRichTextToPasteboard(mode != .inlineReview ? draftContent : currentMarkdown)
+                    appState.copyRichTextToPasteboard(draftContent)
                 }
                 Divider()
                 Button("导出为 .md 文件…") {
                     appState.exportMarkdownWithPanel(
                         defaultTitle: anchor.title,
-                        markdown: mode != .inlineReview ? draftContent : currentMarkdown
+                        markdown: draftContent
                     )
                 }
             } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(showSplitPreview ? Color.accentColor : .secondary)
             }
             .menuStyle(.borderlessButton)
-            .help("复制或导出 Markdown")
+            .help("分屏预览、复制或导出 Markdown")
 
-            HStack(spacing: 2) {
-                ForEach(EditorMode.allCases, id: \.self) { m in
-                    Button {
-                        if mode != .inlineReview && m == .inlineReview && draftContent != currentMarkdown {
-                            saveNow(isAutoSave: true)
-                        }
-                        mode = m
-                    } label: {
-                        Text(m.rawValue)
-                            .font(.system(size: 11, weight: mode == m ? .semibold : .regular))
-                            .foregroundStyle(mode == m ? .primary : .secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                mode == m ? Color.primary.opacity(0.08) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            if mode != .inlineReview {
+            if !isReadingMode {
                 HStack(spacing: 8) {
                     Group {
                         switch saveState {
@@ -561,176 +807,9 @@ struct AnchorReviewView: View {
 
     private func jumpHunk(by delta: Int) {
         guard !pendingPairs.isEmpty else { return }
-        mode = .inlineReview
+        showSuggestionsRail = true
         focusedHunkIndex = (focusedHunkIndex + delta + pendingPairs.count) % pendingPairs.count
-    }
-
-    // MARK: - Nimbalyst 风格行内修改建议纸张
-
-    private var nimbalystInlineDiffSheet: some View {
-        let lines = currentMarkdown.components(separatedBy: "\n")
-        let matched = matchHunks(in: currentMarkdown, pendingPairs: pendingPairs)
-        let mermaidBlocks = extractMermaidLineRanges(lines: lines)
-
-        return ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        if let replacements = matched.replacementsByLine[idx], !replacements.isEmpty {
-                            ForEach(replacements) { replacement in
-                                NimbalystHunkInlineBlock(
-                                    hunk: replacement.hunk,
-                                    isFocused: focusedHunkID == replacement.hunk.id,
-                                    canAccept: true,
-                                    unavailableReason: nil,
-                                    onAccept: { editedText in
-                                        Task {
-                                            await appState.acceptHunk(
-                                                proposalID: replacement.proposal.id,
-                                                hunkID: replacement.hunk.id,
-                                                editedProposedText: editedText
-                                            )
-                                        }
-                                    },
-                                    onReject: {
-                                        Task {
-                                            await appState.rejectHunk(
-                                                proposalID: replacement.proposal.id,
-                                                hunkID: replacement.hunk.id
-                                            )
-                                        }
-                                    }
-                                )
-                                .id(replacement.hunk.id)
-                            }
-                        } else if let mermaid = mermaidBlocks.startMap[idx] {
-                            MermaidDiagramView(source: mermaid)
-                        } else if mermaidBlocks.skipIndices.contains(idx) {
-                            EmptyView()
-                        } else {
-                            QuietDocumentLine(line: line, resolveAssetURL: { appState.resolveAssetURL(for: $0) })
-                                .onTapGesture(count: 2) {
-                                    mode = .rawWrite
-                                }
-                        }
-                    }
-
-                    ForEach(matched.trailingAdditions) { item in
-                        hunkCard(item, canAccept: true, unavailableReason: nil)
-                            .padding(.top, 8)
-                    }
-
-                    ForEach(matched.unmatched) { item in
-                        hunkCard(
-                            item,
-                            canAccept: false,
-                            unavailableReason: "原文未找到或出现多次，无法合并"
-                        )
-                        .padding(.top, 8)
-                    }
-                }
-                .padding(.horizontal, 48)
-                .padding(.vertical, 36)
-                .frame(maxWidth: 740, alignment: .leading)
-                .frame(maxWidth: .infinity)
-            }
-            .background(HarnessTheme.paperBackground)
-            .onChange(of: focusedHunkIndex) { _, _ in
-                if let id = focusedHunkID {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
-                }
-            }
-        }
-    }
-
-    private struct ReviewedHunk: Identifiable {
-        let proposal: ChangeProposal
-        let hunk: DiffHunk
-        var id: UUID { hunk.id }
-    }
-
-    private struct MatchedHunks {
-        var replacementsByLine: [Int: [ReviewedHunk]] = [:]
-        var trailingAdditions: [ReviewedHunk] = []
-        var unmatched: [ReviewedHunk] = []
-    }
-
-    private func matchHunks(
-        in document: String,
-        pendingPairs: [(proposal: ChangeProposal, hunk: DiffHunk)]
-    ) -> MatchedHunks {
-        var result = MatchedHunks()
-        for pair in pendingPairs {
-            let item = ReviewedHunk(proposal: pair.proposal, hunk: pair.hunk)
-            switch HunkMatcher.placement(originalText: pair.hunk.originalText, in: document) {
-            case .replace(let startLine):
-                result.replacementsByLine[startLine, default: []].append(item)
-            case .append:
-                result.trailingAdditions.append(item)
-            case .unmatched:
-                result.unmatched.append(item)
-            }
-        }
-        return result
-    }
-
-    @ViewBuilder
-    private func hunkCard(_ item: ReviewedHunk, canAccept: Bool, unavailableReason: String?) -> some View {
-        NimbalystHunkInlineBlock(
-            hunk: item.hunk,
-            isFocused: focusedHunkID == item.hunk.id,
-            canAccept: canAccept,
-            unavailableReason: unavailableReason,
-            onAccept: { editedText in
-                Task {
-                    await appState.acceptHunk(
-                        proposalID: item.proposal.id,
-                        hunkID: item.hunk.id,
-                        editedProposedText: editedText
-                    )
-                }
-            },
-            onReject: {
-                Task {
-                    await appState.rejectHunk(
-                        proposalID: item.proposal.id,
-                        hunkID: item.hunk.id
-                    )
-                }
-            }
-        )
-        .id(item.hunk.id)
-    }
-
-    private struct MermaidRanges {
-        var startMap: [Int: String] = [:]
-        var skipIndices: Set<Int> = []
-    }
-
-    private func extractMermaidLineRanges(lines: [String]) -> MermaidRanges {
-        var out = MermaidRanges()
-        var idx = 0
-        while idx < lines.count {
-            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces).lowercased()
-            if trimmed == "```mermaid" {
-                let start = idx
-                var body: [String] = []
-                idx += 1
-                while idx < lines.count {
-                    out.skipIndices.insert(idx)
-                    if lines[idx].trimmingCharacters(in: .whitespaces) == "```" {
-                        break
-                    }
-                    body.append(lines[idx])
-                    idx += 1
-                }
-                out.startMap[start] = body.joined(separator: "\n")
-            }
-            idx += 1
-        }
-        return out
+        scrollToFocusedHunk()
     }
 }
 
@@ -1026,43 +1105,163 @@ private struct AnchorHistorySheet: View {
     }
 }
 
-private struct QuietDocumentLine: View {
-    let line: String
-    let resolveAssetURL: (String) -> URL
+// MARK: - 笔记底部「来路」（源随记 + [[ ]] 反向链接 + 提及这篇的随记）
+
+private struct AnchorProvenanceFooter: View {
+    let provenance: AppState.AnchorProvenance
+    let onOpenAnchor: (AnchorDocument) -> Void
+    let onOpenEntry: (RawEntry) -> Void
+
+    @State private var isExpanded: Bool = false
+
+    private var summaryParts: [String] {
+        var parts: [String] = []
+        if provenance.sourceEntry != nil {
+            parts.append("源自 1 条随记")
+        }
+        if !provenance.backlinks.isEmpty {
+            parts.append("\(provenance.backlinks.count) 篇反向链接")
+        }
+        if !provenance.mentioningEntries.isEmpty {
+            parts.append("\(provenance.mentioningEntries.count) 条随记提及")
+        }
+        return parts
+    }
 
     var body: some View {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
-            Spacer().frame(height: 6)
-        } else if let imagePath = MarkdownImageHelper.extractImagePath(from: trimmed) {
-            InlineAssetImageView(url: resolveAssetURL(imagePath))
-        } else if trimmed.hasPrefix("# ") {
-            Text(String(trimmed.dropFirst(2)))
-                .font(.system(size: 24, weight: .bold))
-                .padding(.top, 4)
-        } else if trimmed.hasPrefix("## ") {
-            Text(String(trimmed.dropFirst(3)))
-                .font(.system(size: 19, weight: .semibold))
-                .padding(.top, 10)
-        } else if trimmed.hasPrefix("### ") {
-            Text(String(trimmed.dropFirst(4)))
-                .font(.system(size: 16.5, weight: .semibold))
-                .padding(.top, 6)
-        } else {
-            inlineMarkdown(line)
-                .font(.system(size: 16))
-                .lineSpacing(6)
-                .textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 12)
+                    Text("来路")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text(summaryParts.joined(separator: " · "))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let source = provenance.sourceEntry {
+                            provenanceSection(title: "从这条随记转来", icon: "arrow.turn.down.right") {
+                                provenanceEntryRow(source, badge: "源随记")
+                            }
+                        }
+
+                        if !provenance.backlinks.isEmpty {
+                            provenanceSection(title: "链到这篇的笔记", icon: "link") {
+                                ForEach(provenance.backlinks) { item in
+                                    Button {
+                                        onOpenAnchor(item.anchor)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "lock.doc")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(.secondary)
+                                                Text(item.anchor.title)
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                Text(item.anchor.updatedAt.formatted(.relative(presentation: .named)))
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            if !item.excerpt.isEmpty {
+                                                Text(item.excerpt)
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if !provenance.mentioningEntries.isEmpty {
+                            provenanceSection(title: "提到这篇的随记", icon: "tray") {
+                                ForEach(provenance.mentioningEntries) { entry in
+                                    provenanceEntryRow(entry, badge: entry.source.displayName)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+                }
+                .frame(maxHeight: 200)
+            }
+        }
+        .background(HarnessTheme.paperBackground)
+    }
+
+    @ViewBuilder
+    private func provenanceSection<Content: View>(
+        title: String,
+        icon: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            content()
         }
     }
 
-    private func inlineMarkdown(_ text: String) -> Text {
-        if let attributed = try? AttributedString(
-            markdown: text,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attributed)
+    private func provenanceEntryRow(_ entry: RawEntry, badge: String) -> some View {
+        let compact = entry.content
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Button {
+            onOpenEntry(entry)
+        } label: {
+            HStack(spacing: 8) {
+                Text(String(compact.prefix(96)))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer()
+                Text(badge)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                Text(entry.createdAt.formatted(.relative(presentation: .named)))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
         }
-        return Text(text)
+        .buttonStyle(.plain)
     }
 }

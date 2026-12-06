@@ -260,14 +260,65 @@ enum EditorFontFamily: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum EditorFocusScope: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off = "关闭"
+    case paragraph = "段落"
+    case sentence = "句子"
+
+    var id: String { rawValue }
+}
+
 struct EditorPreferences: Codable, Equatable, Sendable {
     var fontFamily: EditorFontFamily = .sans
     var fontSize: Double = 16.0
     var measureWidth: Double = 700.0
     var hideSyntaxOnInactiveLines: Bool = true
-    var focusMode: Bool = false
+    var focusScope: EditorFocusScope = .off
     var typewriterMode: Bool = false
     var showOutline: Bool = false
+    var showAuthorshipHighlights: Bool = true
+
+    var focusMode: Bool {
+        get { focusScope != .off }
+        set { focusScope = newValue ? .paragraph : .off }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case fontFamily, fontSize, measureWidth, hideSyntaxOnInactiveLines
+        case focusMode, focusScope, typewriterMode, showOutline, showAuthorshipHighlights
+    }
+
+    init() {}
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fontFamily = try c.decodeIfPresent(EditorFontFamily.self, forKey: .fontFamily) ?? .sans
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 16.0
+        measureWidth = try c.decodeIfPresent(Double.self, forKey: .measureWidth) ?? 700.0
+        hideSyntaxOnInactiveLines = try c.decodeIfPresent(Bool.self, forKey: .hideSyntaxOnInactiveLines) ?? true
+        if let decodedScope = try c.decodeIfPresent(EditorFocusScope.self, forKey: .focusScope) {
+            focusScope = decodedScope
+        } else {
+            let legacyFocus = try c.decodeIfPresent(Bool.self, forKey: .focusMode) ?? false
+            focusScope = legacyFocus ? .paragraph : .off
+        }
+        typewriterMode = try c.decodeIfPresent(Bool.self, forKey: .typewriterMode) ?? false
+        showOutline = try c.decodeIfPresent(Bool.self, forKey: .showOutline) ?? false
+        showAuthorshipHighlights = try c.decodeIfPresent(Bool.self, forKey: .showAuthorshipHighlights) ?? true
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(fontFamily, forKey: .fontFamily)
+        try c.encode(fontSize, forKey: .fontSize)
+        try c.encode(measureWidth, forKey: .measureWidth)
+        try c.encode(hideSyntaxOnInactiveLines, forKey: .hideSyntaxOnInactiveLines)
+        try c.encode(focusScope, forKey: .focusScope)
+        try c.encode(focusScope != .off, forKey: .focusMode)
+        try c.encode(typewriterMode, forKey: .typewriterMode)
+        try c.encode(showOutline, forKey: .showOutline)
+        try c.encode(showAuthorshipHighlights, forKey: .showAuthorshipHighlights)
+    }
 }
 
 enum SettingsTab: Hashable {
@@ -299,10 +350,106 @@ final class AppState {
     var editorPrefs: EditorPreferences = EditorPreferences()
     var completionSettings: CompletionSettings = .default
     var isZenMode: Bool = false
+    /// 当前正展开右侧修改建议栏的笔记 ID（用于让 ⌘⇧O 与 Aa 大纲开关与建议栏协调，且避免切标签时 onDisappear 竞态）
+    var activeSuggestionsRailAnchorID: UUID? = nil
+    var dismissSuggestionsRailNonce: Int = 0
+
+    var isActiveAnchorSuggestionsRailOpen: Bool {
+        guard let id = activeSuggestionsRailAnchorID,
+              case .anchor(let activeID) = activeTab?.kind else {
+            return false
+        }
+        return id == activeID
+    }
+
+    var isAISidePanelEffectivelyVisible: Bool {
+        showAISidePanel && !isZenMode && !isActiveAnchorSuggestionsRailOpen
+    }
+
+    func toggleAISidePanelConsideringSuggestionsRail() {
+        if isActiveAnchorSuggestionsRailOpen {
+            dismissSuggestionsRailNonce &+= 1
+            if !showAISidePanel {
+                showAISidePanel = true
+            }
+        } else {
+            showAISidePanel.toggle()
+        }
+    }
+
+    func openAISidePanelConsideringSuggestionsRail() {
+        if isActiveAnchorSuggestionsRailOpen {
+            dismissSuggestionsRailNonce &+= 1
+        }
+        showAISidePanel = true
+    }
+
+    func toggleOutlineConsideringSuggestionsRail() {
+        if isActiveAnchorSuggestionsRailOpen {
+            dismissSuggestionsRailNonce &+= 1
+            if !editorPrefs.showOutline {
+                updateEditorPrefs { $0.showOutline = true }
+            }
+        } else {
+            updateEditorPrefs { $0.showOutline.toggle() }
+        }
+    }
+
+    func setOutlineVisibleConsideringSuggestionsRail(_ visible: Bool) {
+        if visible && isActiveAnchorSuggestionsRailOpen {
+            dismissSuggestionsRailNonce &+= 1
+        }
+        if editorPrefs.showOutline != visible {
+            updateEditorPrefs { $0.showOutline = visible }
+        }
+    }
 
     // MARK: - 多写作标签独立草稿（支持防丢自动暂存）
     var draftsByTabID: [UUID: String] = [:]
     private var draftSaveTask: Task<Void, Never>?
+
+    // MARK: - 会话级作者归属追踪（iA Writer 风格：纯内存，不污染 .md 文件）
+    @ObservationIgnored private var authorshipTrackers: [UUID: TextAuthorshipTracker] = [:]
+    var authorshipRevision: Int = 0
+
+    func authorshipTracker(for docID: UUID) -> TextAuthorshipTracker {
+        authorshipTrackers[docID] ?? TextAuthorshipTracker()
+    }
+
+    func storeAuthorshipTracker(_ tracker: TextAuthorshipTracker, for docID: UUID) {
+        authorshipTrackers[docID] = tracker
+    }
+
+    func recordExternalAuthorshipDiff(docID: UUID, oldText: String, newText: String, source: TextAuthorSource) {
+        var tracker = authorshipTrackers[docID] ?? TextAuthorshipTracker()
+        tracker.applyDiff(oldText: oldText, newText: newText, source: source)
+        authorshipTrackers[docID] = tracker
+        authorshipRevision &+= 1
+    }
+
+    func clearCurrentDocumentAuthorship() {
+        if let docID = activeAuthorshipDocumentID {
+            authorshipTrackers[docID] = TextAuthorshipTracker()
+        } else {
+            authorshipTrackers.removeAll()
+        }
+        authorshipRevision &+= 1
+        showToast("已将当前文档文字全部归为本人")
+    }
+
+    var activeAuthorshipDocumentID: UUID? {
+        guard let tab = activeTab else { return nil }
+        switch tab.kind {
+        case .write: return tab.id
+        case .anchor(let id): return id
+        default: return nil
+        }
+    }
+
+    func activeDocumentAuthorshipSummary() -> (aiChars: Int, pastedChars: Int) {
+        guard let docID = activeAuthorshipDocumentID else { return (0, 0) }
+        return (authorshipTrackers[docID] ?? TextAuthorshipTracker()).summary()
+    }
 
     var currentWritingDraft: String {
         get { draftsByTabID[activeTabID] ?? "" }
@@ -310,7 +457,11 @@ final class AppState {
     }
 
     // MARK: - 右侧 AI 交互侧边栏（Chrome 问问 Gemini 级上下文共享 + @ 跨文档提及 + 会话管理 + 操作脉冲反馈）
-    var showAISidePanel: Bool = true
+    var showAISidePanel: Bool = false {
+        didSet {
+            UserDefaults.standard.set(showAISidePanel, forKey: "HarnessNotes.showAISidePanel")
+        }
+    }
     var sidePanelSection: SidePanelSection = .chat
     var sidePanelInput: String = ""
     var sidePanelMessages: [AISidePanelMessage] = []
@@ -335,9 +486,33 @@ final class AppState {
     var searchQuery: String = ""
     var searchHits: [SearchHit] = []
     var isSearching: Bool = false
+    var focusedRawEntryID: UUID? = nil
+    var focusedRawEntryNonce: Int = 0
+    /// 当从 ⌘K 或相关记录点开早于最近 200 条的历史随记时，临时置顶展示以便稳定落位
+    var pinnedHistoricalRawEntry: RawEntry? = nil
+    /// 从 [[主题]] 点击跳转到 AI 整理页时，滚到并高亮对应的自动主题卡片
+    var focusedTopicClusterID: UUID? = nil
+    var focusedTopicClusterNonce: Int = 0
 
     // MARK: - 写作时零 Token 历史相关记录轻提示（Ambient Recall）
     var ambientRelatedNotes: [AmbientRelatedNote] = []
+    /// 停顿帮助仲裁：行内补全与底栏相关旧记录不在同一次停顿里同时说话
+    var isInlineGhostCompletionActive: Bool = false
+    var isAmbientRelatedPopoverOpen: Bool = false
+    var ambientRecallClaimedCurrentPause: Bool = false
+
+    var shouldSuppressAutoInlineCompletion: Bool {
+        isAmbientRelatedPopoverOpen || ambientRecallClaimedCurrentPause
+    }
+
+    func setInlineGhostCompletionActive(_ active: Bool) {
+        guard isInlineGhostCompletionActive != active else { return }
+        isInlineGhostCompletionActive = active
+        if active {
+            ambientRecallTask?.cancel()
+            ambientRecallClaimedCurrentPause = false
+        }
+    }
     private var ambientRecallTask: Task<Void, Never>?
 
     // MARK: - 补全实测观测仪 & 隐式偏好演化
@@ -693,6 +868,11 @@ final class AppState {
            let decodedPrefs = try? JSONDecoder().decode(EditorPreferences.self, from: prefData) {
             self.editorPrefs = decodedPrefs
         }
+        if UserDefaults.standard.object(forKey: "HarnessNotes.showAISidePanel") != nil {
+            self.showAISidePanel = UserDefaults.standard.bool(forKey: "HarnessNotes.showAISidePanel")
+        } else {
+            self.showAISidePanel = false
+        }
 
         Task {
             await bootstrapVault()
@@ -810,6 +990,7 @@ final class AppState {
     /// 写作时零 Token 后台召回相关历史随记与受保护笔记（本地 FTS5 + Accelerate SIMD，<2ms，不调用 LLM）
     func scheduleAmbientRelatedNotesRefresh(for text: String, excludingAnchorID: UUID? = nil) {
         ambientRecallTask?.cancel()
+        ambientRecallClaimedCurrentPause = false
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleaned.count >= 12 else {
             if !ambientRelatedNotes.isEmpty {
@@ -821,6 +1002,7 @@ final class AppState {
         ambientRecallTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled, let self else { return }
+            guard !self.isInlineGhostCompletionActive else { return }
             await self.refreshAmbientRelatedNotesNow(querySeed: querySeed, excludingAnchorID: excludingAnchorID)
         }
     }
@@ -887,7 +1069,71 @@ final class AppState {
             if results.count >= 4 { break }
         }
 
-        ambientRelatedNotes = Array(results.prefix(4))
+        guard !isInlineGhostCompletionActive else { return }
+        let finalResults = Array(results.prefix(4))
+        ambientRelatedNotes = finalResults
+        if !finalResults.isEmpty {
+            ambientRecallClaimedCurrentPause = true
+        }
+    }
+
+    /// 笔记底部「来路」数据：从哪条随记转来、谁用 [[ ]] 链过这篇、哪些随记提到它
+    struct AnchorBacklinkItem: Identifiable, Hashable {
+        let anchor: AnchorDocument
+        let excerpt: String
+        var id: UUID { anchor.id }
+    }
+
+    struct AnchorProvenance {
+        let sourceEntry: RawEntry?
+        let backlinks: [AnchorBacklinkItem]
+        let mentioningEntries: [RawEntry]
+
+        var totalCount: Int {
+            (sourceEntry == nil ? 0 : 1) + backlinks.count + mentioningEntries.count
+        }
+        var isEmpty: Bool { totalCount == 0 }
+    }
+
+    func anchorProvenance(for anchorID: UUID) -> AnchorProvenance {
+        guard let target = anchors.first(where: { $0.id == anchorID }) else {
+            return AnchorProvenance(sourceEntry: nil, backlinks: [], mentioningEntries: [])
+        }
+
+        let sourceEntry = target.sourceRawEntryID.flatMap { sourceID in
+            entries.first(where: { $0.id == sourceID })
+        }
+
+        let rawTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var backlinks: [AnchorBacklinkItem] = []
+        if !rawTitle.isEmpty {
+            for doc in anchors where doc.id != anchorID {
+                let body = anchorContents[doc.id] ?? ""
+                guard let matchedLine = WikiLinkParser.firstMatchingLine(in: body, targetingTitle: rawTitle) else { continue }
+                backlinks.append(AnchorBacklinkItem(anchor: doc, excerpt: String(matchedLine.prefix(100))))
+            }
+            backlinks.sort { $0.anchor.updatedAt > $1.anchor.updatedAt }
+        }
+
+        var mentioningEntries: [RawEntry] = []
+        if !rawTitle.isEmpty {
+            for entry in entries {
+                if entry.id == target.sourceRawEntryID { continue }
+                let explicitLink = WikiLinkParser.extractTargetTitles(in: entry.content)
+                    .contains { $0.caseInsensitiveCompare(rawTitle) == .orderedSame }
+                if explicitLink {
+                    mentioningEntries.append(entry)
+                    if mentioningEntries.count >= 8 { break }
+                }
+            }
+        }
+
+        return AnchorProvenance(
+            sourceEntry: sourceEntry,
+            backlinks: backlinks,
+            mentioningEntries: mentioningEntries
+        )
     }
 
     private func recordCompletionTelemetry(
@@ -1155,20 +1401,16 @@ final class AppState {
         return result
     }
 
-    /// ⌘+点击 `[[笔记标题]]` 时直接打开对应受保护笔记或自动主题
+    /// ⌘+点击 `[[笔记标题]]` / `[[标题|显示名]]` / `[[标题#小节]]` 时按完整标题打开对应受保护笔记或自动主题
     func openWikiLink(title: String) {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = WikiLinkParser.targetTitle(from: title)
         guard !trimmed.isEmpty else { return }
         if let exact = anchors.first(where: { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }) {
             openAnchorTab(exact)
             return
         }
-        if let partial = anchors.first(where: { $0.title.localizedCaseInsensitiveContains(trimmed) }) {
-            openAnchorTab(partial)
-            return
-        }
-        if let topic = topicClusters.first(where: { $0.title.localizedCaseInsensitiveContains(trimmed) }) {
-            openGardeningHubTab()
+        if let topic = topicClusters.first(where: { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            openGardeningHubTab(focusingTopicID: topic.id)
             showToast("已定位至自动主题「\(topic.title)」")
             return
         }
@@ -1610,6 +1852,9 @@ final class AppState {
         if activeTabID != id {
             ambientRecallTask?.cancel()
             ambientRelatedNotes = []
+            isInlineGhostCompletionActive = false
+            isAmbientRelatedPopoverOpen = false
+            ambientRecallClaimedCurrentPause = false
         }
         activeTabID = id
         if recordHistory {
@@ -1632,7 +1877,22 @@ final class AppState {
         selectTab(tab.id)
     }
 
-    func openRawArchiveTab() {
+    func openRawArchiveTab(focusingEntryID: UUID? = nil, entry: RawEntry? = nil) {
+        let targetID = entry?.id ?? focusingEntryID
+        if let targetID {
+            if isSearching || !searchQuery.isEmpty {
+                searchQuery = ""
+                searchHits = []
+                isSearching = false
+            }
+            if let entry, !entries.contains(where: { $0.id == entry.id }) {
+                pinnedHistoricalRawEntry = entry
+            } else if entries.contains(where: { $0.id == targetID }) {
+                pinnedHistoricalRawEntry = nil
+            }
+            focusedRawEntryID = targetID
+            focusedRawEntryNonce &+= 1
+        }
         if let existing = tabs.first(where: { $0.kind == .rawArchive }) {
             selectTab(existing.id)
             return
@@ -1640,6 +1900,67 @@ final class AppState {
         let tab = BrowserTab(kind: .rawArchive, title: "随记")
         tabs.append(tab)
         selectTab(tab.id)
+    }
+
+    /// 统一剪贴板存入随记入口（主菜单与菜单栏共用）：
+    /// 若剪贴板附带 Safari/浏览器 URL，则按固定形状（标题、链接、日期、引用原文）落盘。
+    func captureClipboardToRawStream() {
+        let pb = NSPasteboard.general
+        let plainText = pb.string(forType: .string)
+
+        var extractedURL: String? = pb.string(forType: .URL)
+            ?? pb.string(forType: NSPasteboard.PasteboardType("public.url"))
+        var extractedTitle: String? = pb.string(forType: NSPasteboard.PasteboardType("public.url-name"))
+
+        // Safari / WebKit 复制网页链接或选区时常写入 WebURLsWithTitlesPboardType = [[urls], [titles]]
+        if let list = pb.propertyList(forType: NSPasteboard.PasteboardType("WebURLsWithTitlesPboardType")) as? [[String]] {
+            if extractedURL == nil, let firstURL = list.first?.first, !firstURL.isEmpty {
+                extractedURL = firstURL
+            }
+            if (extractedTitle == nil || extractedTitle?.isEmpty == true),
+               list.count >= 2,
+               let firstTitle = list[1].first,
+               !firstTitle.isEmpty {
+                extractedTitle = firstTitle
+            }
+        }
+
+        // Chrome / Arc / Edge 划选文字复制时通常写入 org.chromium.source-url
+        if extractedURL == nil,
+           let chromiumURL = pb.string(forType: NSPasteboard.PasteboardType("org.chromium.source-url")),
+           !chromiumURL.isEmpty {
+            extractedURL = chromiumURL
+        }
+
+        // Safari 划选文字复制时通常把页面地址写入 com.apple.webarchive 的 WebMainResource.WebResourceURL
+        if (extractedURL == nil || extractedTitle == nil),
+           let archiveData = pb.data(forType: NSPasteboard.PasteboardType("com.apple.webarchive")) {
+            let meta = ClipboardClippingFormatter.extractMetadataFromWebArchive(archiveData)
+            if extractedURL == nil { extractedURL = meta.url }
+            if extractedTitle == nil { extractedTitle = meta.title }
+        }
+
+        // 兜底：从 public.html 片段提取 SourceURL / og:url / canonical 与标题
+        if (extractedURL == nil || extractedTitle == nil),
+           let html = pb.string(forType: .html) {
+            let meta = ClipboardClippingFormatter.extractMetadataFromHTML(html)
+            if extractedURL == nil { extractedURL = meta.url }
+            if extractedTitle == nil { extractedTitle = meta.title }
+        }
+
+        guard let formatted = ClipboardClippingFormatter.format(
+            text: plainText,
+            url: extractedURL,
+            title: extractedTitle
+        ) else {
+            showToast("剪贴板中暂无可存入的文本")
+            return
+        }
+
+        Task {
+            await capture(content: formatted.markdown, source: .clipper)
+            showToast(formatted.isStructuredWebClip ? "已将网页摘录存入随记" : "已将剪贴板内容存入随记")
+        }
     }
 
     func openAnchorTab(_ anchor: AnchorDocument) {
@@ -1682,7 +2003,11 @@ final class AppState {
         selectTab(tab.id)
     }
 
-    func openGardeningHubTab() {
+    func openGardeningHubTab(focusingTopicID: UUID? = nil) {
+        if let topicID = focusingTopicID {
+            focusedTopicClusterID = topicID
+            focusedTopicClusterNonce &+= 1
+        }
         if let existing = tabs.first(where: { $0.kind == .gardeningHub }) {
             selectTab(existing.id)
             return
@@ -3293,6 +3618,7 @@ final class AppState {
                 updated = existing.hasSuffix("\n") ? "\(existing)\n\(content)" : "\(existing)\n\n\(content)"
             }
             updateDraft(updated, forTab: activeTabID)
+            recordExternalAuthorshipDiff(docID: activeTabID, oldText: existing, newText: updated, source: .ai)
             return AgentToolExecutionResult(
                 toolName: call.name,
                 ok: true,
@@ -3459,7 +3785,7 @@ final class AppState {
                 toggleZenMode()
                 return AgentToolExecutionResult(toolName: call.name, ok: true, summary: isZenMode ? "已进入纯净写作模式" : "已退出纯净写作模式", output: "")
             case "outline":
-                updateEditorPrefs { $0.showOutline.toggle() }
+                toggleOutlineConsideringSuggestionsRail()
                 return AgentToolExecutionResult(toolName: call.name, ok: true, summary: editorPrefs.showOutline ? "已展开大纲目录" : "已隐藏大纲目录", output: "")
             default:
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未知导航目标：\(target)", output: "")
@@ -3653,7 +3979,7 @@ final class AppState {
         let excerpt = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !excerpt.isEmpty else { return }
 
-        showAISidePanel = true
+        openAISidePanelConsideringSuggestionsRail()
         sidePanelSection = .chat
 
         if let anchorID, action != .askAI,
@@ -3897,7 +4223,14 @@ final class AppState {
             anchors = try await anchorStore.listAnchors()
             proposals = try await anchorStore.listProposals()
             if let content = try? await anchorStore.readContent(of: updatedAnchor) {
+                let previous = anchorContents[updatedAnchor.id] ?? ""
                 anchorContents[updatedAnchor.id] = content
+                recordExternalAuthorshipDiff(
+                    docID: updatedAnchor.id,
+                    oldText: previous,
+                    newText: content,
+                    source: editedProposedText == nil ? .ai : .human
+                )
             }
             showToast(editedProposedText == nil ? "✓ 已接受该处修改建议" : "✓ 已保存微调并接受该处修改建议")
         } catch {
@@ -3921,11 +4254,15 @@ final class AppState {
         guard let anchorStore else { return }
         lastInternalWriteAt = Date()
         do {
+            let previousAll = anchorContents[anchorID] ?? ""
             for p in targets {
                 let (updatedAnchor, _) = try await anchorStore.acceptProposal(id: p.id)
                 if let content = try? await anchorStore.readContent(of: updatedAnchor) {
                     anchorContents[updatedAnchor.id] = content
                 }
+            }
+            if let latestAll = anchorContents[anchorID] {
+                recordExternalAuthorshipDiff(docID: anchorID, oldText: previousAll, newText: latestAll, source: .ai)
             }
             anchors = try await anchorStore.listAnchors()
             proposals = try await anchorStore.listProposals()
@@ -4027,7 +4364,7 @@ final class AppState {
     }
 
     func discussInsightInSidePanel(_ insight: SocraticInsight) async {
-        showAISidePanel = true
+        openAISidePanelConsideringSuggestionsRail()
         sidePanelSection = .chat
         sidePanelInput = "针对思考提醒「\(insight.title)」：\(insight.promptQuestion) 请结合我相关的随记帮我深入分析一下。"
         await updateInsightStatus(insight.id, status: .acknowledged)

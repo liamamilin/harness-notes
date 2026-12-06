@@ -45,7 +45,7 @@ struct RootShellView: View {
                         }
                         .animation(.easeInOut(duration: 0.25), value: appState.agentHighlightedTabID)
 
-                    if appState.showAISidePanel && !appState.isZenMode {
+                    if appState.isAISidePanelEffectivelyVisible {
                         AISidePanelView(appState: appState)
                             .frame(minWidth: 290, idealWidth: 340, maxWidth: 440, maxHeight: .infinity)
                     }
@@ -308,7 +308,7 @@ struct RootShellView: View {
 
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
-                    appState.showAISidePanel.toggle()
+                    appState.toggleAISidePanelConsideringSuggestionsRail()
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -317,11 +317,11 @@ struct RootShellView: View {
                     Text("AI 助手")
                         .font(.system(size: 11.5, weight: .medium))
                 }
-                .foregroundStyle(appState.showAISidePanel ? .primary : .secondary)
+                .foregroundStyle(appState.isAISidePanelEffectivelyVisible ? .primary : .secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
-                    appState.showAISidePanel ? Color.primary.opacity(0.09) : Color.clear,
+                    appState.isAISidePanelEffectivelyVisible ? Color.primary.opacity(0.09) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
             }

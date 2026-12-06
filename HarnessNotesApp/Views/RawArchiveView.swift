@@ -7,11 +7,18 @@ struct RawArchiveView: View {
 
     @State private var selectedEntry: RawEntry?
     @State private var localFilter: String = ""
+    @State private var highlightedEntryID: UUID?
+    @State private var highlightClearTask: Task<Void, Never>?
 
     private var displayedRows: [(entry: RawEntry, matchKind: SearchMatchKind?)] {
-        let base: [(entry: RawEntry, matchKind: SearchMatchKind?)] = appState.isSearching
+        var base: [(entry: RawEntry, matchKind: SearchMatchKind?)] = appState.isSearching
             ? appState.searchHits.map { ($0.entry, $0.matchKind) }
             : appState.entries.map { ($0, nil) }
+        if !appState.isSearching,
+           let pinned = appState.pinnedHistoricalRawEntry,
+           !base.contains(where: { $0.entry.id == pinned.id }) {
+            base.insert((pinned, nil), at: 0)
+        }
         let q = localFilter.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return base }
         return base.filter {
@@ -31,8 +38,9 @@ struct RawArchiveView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(appState.isSearching ? "搜索结果（\(displayedRows.count)）" : "随记")
                         .font(.title2.weight(.semibold))
@@ -79,6 +87,28 @@ struct RawArchiveView: View {
                     }
                 }
 
+                if !appState.isSearching, let pinned = appState.pinnedHistoricalRawEntry,
+                   !appState.entries.contains(where: { $0.id == pinned.id }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.accentColor)
+                        Text("已定位早于最近 200 条的历史随记并临时置顶")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("收起定位") {
+                            appState.pinnedHistoricalRawEntry = nil
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+
                 if displayedRows.isEmpty {
                     Text(appState.isSearching ? "未找到匹配的随记。" : "还没有随记。在「写作」页写下想法后按 ⌘↩ 即可存入。")
                         .font(.subheadline)
@@ -93,6 +123,7 @@ struct RawArchiveView: View {
                                 entry: row.entry,
                                 matchKind: row.matchKind,
                                 linkedAnchor: linked,
+                                isHighlighted: highlightedEntryID == row.entry.id,
                                 resolveAssetURL: { appState.resolveAssetURL(for: $0) },
                                 onOpenDetail: {
                                     selectedEntry = row.entry
@@ -113,6 +144,7 @@ struct RawArchiveView: View {
                                     Task { await appState.compileIntentInNewTab(query: query) }
                                 }
                             )
+                            .id(row.entry.id)
                             Divider().opacity(0.22)
                         }
                     }
@@ -122,8 +154,15 @@ struct RawArchiveView: View {
             .padding(.vertical, 36)
             .frame(maxWidth: 780, alignment: .leading)
             .frame(maxWidth: .infinity)
+            }
+            .background(HarnessTheme.paperBackground)
+            .onAppear {
+                scrollToFocusedEntryIfNeeded(using: proxy)
+            }
+            .onChange(of: appState.focusedRawEntryNonce) { _, _ in
+                scrollToFocusedEntryIfNeeded(using: proxy)
+            }
         }
-        .background(HarnessTheme.paperBackground)
         .sheet(item: $selectedEntry) { entry in
             let linked = appState.linkedAnchor(forRawEntry: entry)
             RawEntryDetailSheet(
@@ -156,12 +195,43 @@ struct RawArchiveView: View {
             )
         }
     }
+
+    private func scrollToFocusedEntryIfNeeded(using proxy: ScrollViewProxy) {
+        guard let targetID = appState.focusedRawEntryID else { return }
+        localFilter = ""
+        highlightedEntryID = targetID
+        highlightClearTask?.cancel()
+        // 两阶段滚动校准：
+        // 1) 立即无动画初跳，促使 LazyVStack 实例化目标及相邻条目并计算真实行高
+        // 2) 120ms 后按真实行高二次居中校准，避免远距离目标因估算行高偏差而滚偏
+        DispatchQueue.main.async {
+            proxy.scrollTo(targetID, anchor: .center)
+        }
+        highlightClearTask = Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
+            try? await Task.sleep(for: .milliseconds(4000))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.35)) {
+                if highlightedEntryID == targetID {
+                    highlightedEntryID = nil
+                }
+            }
+            if appState.focusedRawEntryID == targetID {
+                appState.focusedRawEntryID = nil
+            }
+        }
+    }
 }
 
 private struct ArchiveRow: View {
     let entry: RawEntry
     let matchKind: SearchMatchKind?
     let linkedAnchor: AnchorDocument?
+    let isHighlighted: Bool
     let resolveAssetURL: (String) -> URL
     let onOpenDetail: () -> Void
     let onOpenLinkedAnchor: (AnchorDocument) -> Void
@@ -264,8 +334,14 @@ private struct ArchiveRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(
-            isHovering ? Color.primary.opacity(0.035) : Color.clear,
+            isHighlighted
+                ? Color.accentColor.opacity(0.09)
+                : (isHovering ? Color.primary.opacity(0.035) : Color.clear),
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isHighlighted ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1.2)
         )
         .onHover { hovering in
             isHovering = hovering
