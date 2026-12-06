@@ -29,6 +29,8 @@ public enum EntrySource: String, Codable, CaseIterable, Sendable {
     case clipper
     case voice
     case fileImport
+    case mcp
+    case shortcut
 
     public var displayName: String {
         switch self {
@@ -36,6 +38,8 @@ public enum EntrySource: String, Codable, CaseIterable, Sendable {
         case .clipper: return "摘录"
         case .voice: return "语音"
         case .fileImport: return "导入"
+        case .mcp: return "MCP"
+        case .shortcut: return "快捷指令"
         }
     }
 
@@ -45,6 +49,8 @@ public enum EntrySource: String, Codable, CaseIterable, Sendable {
         case .clipper: return "doc.on.clipboard"
         case .voice: return "waveform"
         case .fileImport: return "square.and.arrow.down"
+        case .mcp: return "network"
+        case .shortcut: return "bolt.badge.automatic"
         }
     }
 }

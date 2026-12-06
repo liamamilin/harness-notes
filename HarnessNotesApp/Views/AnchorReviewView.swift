@@ -13,6 +13,8 @@ struct AnchorReviewView: View {
 
     enum EditorMode: String, CaseIterable {
         case inlineReview = "审阅建议"
+        case livePreview = "阅读"
+        case splitPreview = "分屏"
         case rawWrite = "编辑"
     }
 
@@ -58,145 +60,66 @@ struct AnchorReviewView: View {
 
                 if mode == .inlineReview {
                     nimbalystInlineDiffSheet
-                } else {
-                    ZStack(alignment: .bottomTrailing) {
-                        MarkdownEditorView(
-                            text: $draftContent,
-                            placeholder: "开始编辑受保护笔记…（/ 插入 · [[ 引用 · ⌥Tab 补全 · ⌘F 查找 · 自动保存）",
-                            isEditable: true,
-                            autoFocus: false,
-                            preferences: appState.editorPrefs,
-                            completionSettings: appState.completionSettings,
-                            topVerticalInset: 36,
-                            wikiLinkSuggestions: appState.wikiLinkSuggestions,
-                            tagSuggestions: appState.knownVaultTags,
+                } else if mode == .livePreview {
+                    ScrollView {
+                        RenderedMarkdownBlocks(
+                            markdown: draftContent,
                             resolveAssetURL: { appState.resolveAssetURL(for: $0) },
-                            onCommandEnter: {
-                                saveNow(isAutoSave: false)
+                            onToggleTaskLine: { lineIdx in
+                                toggleAnchorTaskCheckbox(atLine: lineIdx)
                             },
-                            onImageDataReceived: { data, ext, insertAtCursor in
-                                Task {
-                                    if let relPath = await appState.saveImageAsset(data: data, fileExtension: ext) {
-                                        insertAtCursor("\n![image](\(relPath))\n")
-                                    }
-                                }
+                            onCopyCode: { code in
+                                appState.copyMarkdownToPasteboard(code)
                             },
-                            onSelectionAIAction: { selectedText, action in
-                                // 触发 AI 改写前先确保当前最新草稿落盘
-                                if draftContent != currentMarkdown {
-                                    saveNow(isAutoSave: true)
-                                }
-                                Task {
-                                    await appState.handleSelectionAIAction(
-                                        selectedText: selectedText,
-                                        action: action,
-                                        anchorID: anchorID
-                                    )
-                                }
-                            },
-                            onSelectionStatsChange: { count in
-                                selectedCharCount = count
-                            },
-                            onOpenWikiLink: { title in
-                                appState.openWikiLink(title: title)
-                            },
-                            onCloseOutline: {
-                                appState.updateEditorPrefs { $0.showOutline = false }
-                            },
-                            onRequestInlineCompletion: { prefix, suffix, manual in
-                                await appState.requestInlineCompletion(
-                                    prefix: prefix,
-                                    suffix: suffix,
-                                    documentTitle: anchor.title,
-                                    manualTrigger: manual
-                                )
+                            onMarkdownChange: { updated in
+                                draftContent = updated
                             }
                         )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(HarnessTheme.paperBackground)
-
-                        // 右下角补全风格快切 + 字数与阅读时间轻统计
-                        let totalChars = draftContent.trimmingCharacters(in: .whitespacesAndNewlines).count
-                        let readMins = max(1, Int(ceil(Double(totalChars) / 380.0)))
-                        HStack(spacing: 8) {
-                            Menu {
-                                Section("触发模式") {
-                                    ForEach(CompletionTriggerMode.allCases) { mode in
-                                        Button {
-                                            appState.selectCompletionTriggerMode(mode)
-                                        } label: {
-                                            if mode == appState.completionSettings.triggerMode {
-                                                Label(mode.displayName, systemImage: "checkmark")
-                                            } else {
-                                                Text(mode.displayName)
-                                            }
-                                        }
-                                    }
-                                }
-                                Divider()
-                                Toggle("补全时启用记忆向量检索", isOn: Binding(
-                                    get: { appState.completionSettings.enableVaultMemorySearch },
-                                    set: { val in appState.updateCompletionSettings { $0.enableVaultMemorySearch = val } }
-                                ))
-                                Divider()
-                                Section("切换补全风格") {
-                                    ForEach(appState.completionSettings.styles) { style in
-                                        Button {
-                                            appState.selectCompletionStyle(style.id)
-                                        } label: {
-                                            if style.id == appState.completionSettings.activeStyle.id {
-                                                Label(style.name, systemImage: "checkmark")
-                                            } else {
-                                                Text(style.name)
-                                            }
-                                        }
-                                    }
-                                }
-                                Divider()
-                                Button("管理与自定义补全设置…") {
-                                    appState.selectedSettingsTab = .completion
-                                    openSettings()
-                                    NSApp.activate(ignoringOtherApps: true)
-                                }
-                            } label: {
-                                HStack(spacing: 3.5) {
-                                    Image(systemName: "sparkle")
-                                        .font(.system(size: 9.5))
-                                    Text("\(appState.completionSettings.activeStyle.name) · \(appState.completionSettings.triggerMode.shortLabel)")
-                                        .font(.system(size: 11))
-                                }
-                                .foregroundStyle(.tertiary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2.5)
-                                .background(Color.primary.opacity(0.04), in: Capsule())
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            .help("当前：\(appState.completionSettings.triggerMode.displayName)（\(appState.completionSettings.triggerMode.detailHint)）· ⌥Tab 随时手动触发")
-
-                            if selectedCharCount > 0 {
-                                Text("已选 \(selectedCharCount) 字 ·")
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text("\(totalChars) 字")
-                            if totalChars >= 240 {
-                                Text("· 约 \(readMins) 分钟")
-                            }
-                        }
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .padding(.trailing, appState.editorPrefs.showOutline ? 206 : 0)
+                        .padding(.horizontal, 48)
+                        .padding(.vertical, 32)
+                        .frame(maxWidth: 880, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                     }
+                    .background(HarnessTheme.paperBackground)
+                } else if mode == .splitPreview {
+                    HSplitView {
+                        anchorEditorCanvas(anchor: anchor)
+                            .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                        ScrollView {
+                            RenderedMarkdownBlocks(
+                                markdown: draftContent,
+                                resolveAssetURL: { appState.resolveAssetURL(for: $0) },
+                                onToggleTaskLine: { lineIdx in
+                                    toggleAnchorTaskCheckbox(atLine: lineIdx)
+                                },
+                                onCopyCode: { code in
+                                    appState.copyMarkdownToPasteboard(code)
+                                },
+                                onMarkdownChange: { updated in
+                                    draftContent = updated
+                                }
+                            )
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 28)
+                            .frame(maxWidth: 860, alignment: .leading)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .background(HarnessTheme.paperBackground)
+                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    anchorEditorCanvas(anchor: anchor)
                 }
             }
         }
         .background(HarnessTheme.paperBackground)
         .sheet(isPresented: $showHistorySheet) {
             AnchorHistorySheet(
+                appState: appState,
+                anchorID: anchorID,
                 title: anchor?.title ?? "版本历史",
-                snapshots: snapshots,
+                currentContent: mode != .inlineReview ? draftContent : currentMarkdown,
+                initialSnapshots: snapshots,
                 onRestore: { snap in
                     showHistorySheet = false
                     Task { await appState.restoreAnchorSnapshot(anchorID: anchorID, snapshotID: snap.id) }
@@ -208,6 +131,7 @@ struct AnchorReviewView: View {
             draftContent = currentMarkdown
             saveState = .saved
             mode = pendingPairs.isEmpty ? .rawWrite : .inlineReview
+            appState.scheduleAmbientRelatedNotesRefresh(for: currentMarkdown, excludingAnchorID: anchorID)
         }
         .onDisappear {
             autoSaveTask?.cancel()
@@ -227,6 +151,7 @@ struct AnchorReviewView: View {
             }
         }
         .onChange(of: draftContent) { _, newValue in
+            appState.scheduleAmbientRelatedNotesRefresh(for: newValue, excludingAnchorID: anchorID)
             guard newValue != currentMarkdown else {
                 saveState = .saved
                 return
@@ -234,7 +159,8 @@ struct AnchorReviewView: View {
             scheduleAutoSave(content: newValue)
         }
         .onChange(of: currentMarkdown) { _, newValue in
-            if draftContent != newValue {
+            // 严防吞字：仅在本地没有未落盘的新输入时才同步外部变更或保存回流
+            if saveState != .dirty && draftContent != newValue {
                 draftContent = newValue
                 saveState = .saved
             }
@@ -245,11 +171,165 @@ struct AnchorReviewView: View {
                 focusedHunkIndex = 0
             } else if newCount > 0 {
                 focusedHunkIndex = min(focusedHunkIndex, newCount - 1)
+            } else if oldCount > 0 && newCount == 0 && mode == .inlineReview {
+                // 审阅完最后一条建议后平滑切回编辑态，直接继续写作
+                withAnimation(.easeOut(duration: 0.15)) {
+                    mode = .rawWrite
+                }
             }
         }
     }
 
     // MARK: - 极细顶部控制条
+
+    private func anchorEditorCanvas(anchor: AnchorDocument) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            MarkdownEditorView(
+                text: $draftContent,
+                placeholder: "开始编辑受保护笔记…（/ 插入 · [[ 引用 · ⌥Tab 补全 · ⌘F 查找 · 自动保存）",
+                isEditable: true,
+                autoFocus: false,
+                preferences: appState.editorPrefs,
+                completionSettings: appState.completionSettings,
+                topVerticalInset: 36,
+                wikiLinkSuggestions: appState.wikiLinkSuggestions,
+                tagSuggestions: appState.knownVaultTags,
+                resolveAssetURL: { appState.resolveAssetURL(for: $0) },
+                onCommandEnter: {
+                    saveNow(isAutoSave: false)
+                },
+                onImageDataReceived: { data, ext, insertAtCursor in
+                    Task {
+                        if let relPath = await appState.saveImageAsset(data: data, fileExtension: ext) {
+                            insertAtCursor("\n![image](\(relPath))\n")
+                        }
+                    }
+                },
+                onSelectionAIAction: { selectedText, action in
+                    if draftContent != currentMarkdown {
+                        saveNow(isAutoSave: true)
+                    }
+                    Task {
+                        await appState.handleSelectionAIAction(
+                            selectedText: selectedText,
+                            action: action,
+                            anchorID: anchorID
+                        )
+                    }
+                },
+                onSelectionStatsChange: { count in
+                    selectedCharCount = count
+                },
+                onOpenWikiLink: { title in
+                    appState.openWikiLink(title: title)
+                },
+                onCloseOutline: {
+                    appState.updateEditorPrefs { $0.showOutline = false }
+                },
+                onRequestInlineCompletion: { prefix, suffix, manual, onPartial in
+                    await appState.requestInlineCompletion(
+                        prefix: prefix,
+                        suffix: suffix,
+                        documentTitle: anchor.title,
+                        manualTrigger: manual,
+                        onPartial: onPartial
+                    )
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(HarnessTheme.paperBackground)
+
+            let totalChars = draftContent.trimmingCharacters(in: .whitespacesAndNewlines).count
+            let readMins = max(1, Int(ceil(Double(totalChars) / 380.0)))
+            HStack(spacing: 8) {
+                AmbientRelatedNotesPill(appState: appState) { snippet in
+                    draftContent += snippet
+                }
+
+                Menu {
+                    Section("触发模式") {
+                        ForEach(CompletionTriggerMode.allCases) { mode in
+                            Button {
+                                appState.selectCompletionTriggerMode(mode)
+                            } label: {
+                                if mode == appState.completionSettings.triggerMode {
+                                    Label(mode.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.displayName)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Toggle("补全时启用记忆向量检索", isOn: Binding(
+                        get: { appState.completionSettings.enableVaultMemorySearch },
+                        set: { val in appState.updateCompletionSettings { $0.enableVaultMemorySearch = val } }
+                    ))
+                    Divider()
+                    Section("切换补全风格") {
+                        ForEach(appState.completionSettings.styles) { style in
+                            Button {
+                                appState.selectCompletionStyle(style.id)
+                            } label: {
+                                if style.id == appState.completionSettings.activeStyle.id {
+                                    Label(style.name, systemImage: "checkmark")
+                                } else {
+                                    Text(style.name)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("管理与自定义补全设置…") {
+                        appState.selectedSettingsTab = .completion
+                        openSettings()
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "sparkle")
+                            .font(.system(size: 9.5))
+                        Text("\(appState.completionSettings.activeStyle.name) · \(appState.completionSettings.triggerMode.shortLabel)")
+                            .font(.system(size: 11))
+                    }
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.04), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("当前：\(appState.completionSettings.triggerMode.displayName)（\(appState.completionSettings.triggerMode.detailHint)）· ⌥Tab 随时手动触发")
+
+                if selectedCharCount > 0 {
+                    Text("已选 \(selectedCharCount) 字 ·")
+                        .foregroundStyle(.secondary)
+                }
+                Text("\(totalChars) 字")
+                if totalChars >= 240 {
+                    Text("· 约 \(readMins) 分钟")
+                }
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .padding(.trailing, appState.editorPrefs.showOutline ? 206 : 0)
+        }
+    }
+
+    private func toggleAnchorTaskCheckbox(atLine index: Int) {
+        var lines = draftContent.components(separatedBy: "\n")
+        guard lines.indices.contains(index) else { return }
+        if let r = lines[index].range(of: "[ ]") {
+            lines[index].replaceSubrange(r, with: "[x]")
+        } else if let r = lines[index].range(of: "[x]") ?? lines[index].range(of: "[X]") {
+            lines[index].replaceSubrange(r, with: "[ ]")
+        } else {
+            return
+        }
+        draftContent = lines.joined(separator: "\n")
+    }
 
     private func topStrip(anchor: AnchorDocument) -> some View {
         HStack(spacing: 10) {
@@ -377,12 +457,16 @@ struct AnchorReviewView: View {
             // 导出 / 复制 Markdown
             Menu {
                 Button("复制 Markdown") {
-                    appState.copyMarkdownToPasteboard(mode == .rawWrite ? draftContent : currentMarkdown)
+                    appState.copyMarkdownToPasteboard(mode != .inlineReview ? draftContent : currentMarkdown)
                 }
+                Button("复制为富文本（飞书/邮件友好）") {
+                    appState.copyRichTextToPasteboard(mode != .inlineReview ? draftContent : currentMarkdown)
+                }
+                Divider()
                 Button("导出为 .md 文件…") {
                     appState.exportMarkdownWithPanel(
                         defaultTitle: anchor.title,
-                        markdown: mode == .rawWrite ? draftContent : currentMarkdown
+                        markdown: mode != .inlineReview ? draftContent : currentMarkdown
                     )
                 }
             } label: {
@@ -396,6 +480,9 @@ struct AnchorReviewView: View {
             HStack(spacing: 2) {
                 ForEach(EditorMode.allCases, id: \.self) { m in
                     Button {
+                        if mode != .inlineReview && m == .inlineReview && draftContent != currentMarkdown {
+                            saveNow(isAutoSave: true)
+                        }
                         mode = m
                     } label: {
                         Text(m.rawValue)
@@ -412,7 +499,7 @@ struct AnchorReviewView: View {
                 }
             }
 
-            if mode == .rawWrite {
+            if mode != .inlineReview {
                 HStack(spacing: 8) {
                     Group {
                         switch saveState {
@@ -764,12 +851,17 @@ private struct NimbalystHunkInlineBlock: View {
 // MARK: - 笔记版本历史弹窗（File History）
 
 private struct AnchorHistorySheet: View {
+    let appState: AppState
+    let anchorID: UUID
     let title: String
-    let snapshots: [AnchorSnapshot]
+    let currentContent: String
+    let initialSnapshots: [AnchorSnapshot]
     let onRestore: (AnchorSnapshot) -> Void
     let onClose: () -> Void
 
+    @State private var snapshots: [AnchorSnapshot] = []
     @State private var selectedID: UUID?
+    @State private var isLoading: Bool = true
 
     private var selectedSnapshot: AnchorSnapshot? {
         if let id = selectedID {
@@ -792,12 +884,16 @@ private struct AnchorHistorySheet: View {
                 Button("关闭", action: onClose)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(16)
 
             Rectangle().fill(HarnessTheme.hairline).frame(height: 1)
 
-            if snapshots.isEmpty {
+            if isLoading && snapshots.isEmpty {
+                ProgressView("加载历史快照…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if snapshots.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "clock")
                         .font(.system(size: 28))
@@ -827,16 +923,28 @@ private struct AnchorHistorySheet: View {
 
                     if let snap = selectedSnapshot {
                         VStack(alignment: .leading, spacing: 0) {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text("快照预览（\(snap.content.count) 字）")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                let delta = snap.content.count - currentContent.count
+                                Text(
+                                    snap.content == currentContent
+                                        ? "与当前一致"
+                                        : (delta > 0 ? "较当前 +\(delta) 字" : (delta < 0 ? "较当前 \(delta) 字" : "字数相同、内容有差异"))
+                                )
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(snap.content == currentContent ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.orange))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(0.05), in: Capsule())
                                 Spacer()
                                 Button("恢复到此版本") {
                                     onRestore(snap)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
+                                .disabled(snap.content == currentContent)
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
@@ -857,8 +965,17 @@ private struct AnchorHistorySheet: View {
             }
         }
         .frame(width: 680, height: 460)
-        .onAppear {
-            selectedID = snapshots.first?.id
+        .task(id: anchorID) {
+            if !initialSnapshots.isEmpty {
+                snapshots = initialSnapshots
+                selectedID = initialSnapshots.first?.id
+            }
+            let loaded = await appState.listAnchorSnapshots(anchorID: anchorID)
+            snapshots = loaded
+            if selectedID == nil || !loaded.contains(where: { $0.id == selectedID }) {
+                selectedID = loaded.first?.id
+            }
+            isLoading = false
         }
     }
 }

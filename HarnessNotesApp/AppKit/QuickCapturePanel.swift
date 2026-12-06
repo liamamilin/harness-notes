@@ -11,7 +11,10 @@ final class QuickCaptureController {
     private var panel: NSPanel?
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    private var resignKeyObserver: NSObjectProtocol?
     private weak var appState: AppState?
+
+    static let didShowNotification = Notification.Name("HarnessNotes.quickCaptureDidShow")
 
     private init() {}
 
@@ -37,6 +40,7 @@ final class QuickCaptureController {
         centerPanelOnActiveScreen(panel)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
+        NotificationCenter.default.post(name: Self.didShowNotification, object: nil)
     }
 
     func hide() {
@@ -71,6 +75,16 @@ final class QuickCaptureController {
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         self.panel = panel
+
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.hide()
+            }
+        }
     }
 
     private func centerPanelOnActiveScreen(_ panel: NSPanel) {
@@ -143,12 +157,12 @@ private struct QuickCaptureHUDView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Picker("", selection: $selectedSource) {
-                    ForEach(EntrySource.allCases, id: \.self) { src in
+                    ForEach([EntrySource.quickCapture, .clipper, .voice], id: \.self) { src in
                         Text(src.displayName).tag(src)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 220)
+                .frame(width: 196)
                 .controlSize(.small)
             }
             .padding(.horizontal, 16)
@@ -207,6 +221,9 @@ private struct QuickCaptureHUDView: View {
                 .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
         )
         .onAppear {
+            isFocused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: QuickCaptureController.didShowNotification)) { _ in
             isFocused = true
         }
     }

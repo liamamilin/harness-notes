@@ -10,6 +10,10 @@ let package = Package(
         .library(
             name: "HarnessCore",
             targets: ["HarnessCore"]
+        ),
+        .executable(
+            name: "harness-mcp",
+            targets: ["HarnessMCPServer"]
         )
     ],
     dependencies: [
@@ -21,6 +25,13 @@ let package = Package(
             dependencies: [
                 .product(name: "GRDB", package: "GRDB.swift")
             ],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ]
+        ),
+        .executableTarget(
+            name: "HarnessMCPServer",
+            dependencies: ["HarnessCore"],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

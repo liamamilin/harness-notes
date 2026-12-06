@@ -37,6 +37,40 @@ struct PolicyConstitutionView: View {
                     .buttonStyle(.borderedProminent)
                 }
 
+                // 隐式偏好演化建议（仅当检测到明确习惯信号时呈现）
+                if !appState.implicitPreferenceSuggestions.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("从你的近期操作中发现的偏好建议", systemImage: "sparkles")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        ForEach(appState.implicitPreferenceSuggestions) { item in
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.proposedRule)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                    Text(item.evidence)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("忽略") {
+                                    appState.dismissImplicitPreferenceSuggestion(item)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                Button("采纳写入") {
+                                    Task { await appState.acceptImplicitPreferenceSuggestion(item) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            .padding(10)
+                            .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }
+
                 // 归类偏好
                 ruleSection(
                     title: "归类与整理偏好",
@@ -72,6 +106,9 @@ struct PolicyConstitutionView: View {
                 }
             }
             .padding(24)
+        }
+        .onAppear {
+            appState.refreshImplicitPreferenceSuggestions()
         }
     }
 

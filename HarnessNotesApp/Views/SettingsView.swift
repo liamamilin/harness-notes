@@ -386,6 +386,34 @@ struct SettingsView: View {
                     }
                     Spacer()
                 }
+
+                if !appState.completionTelemetry.isEmpty {
+                    let samples = appState.completionTelemetry
+                    let hitCount = samples.filter(\.cacheHit).count
+                    let hitRate = Int((Double(hitCount) / Double(samples.count)) * 100)
+                    let nonCache = samples.filter { !$0.cacheHit }
+                    let avgLatency = nonCache.isEmpty ? 0 : nonCache.map(\.latencyMs).reduce(0, +) / nonCache.count
+                    let avgPrompt = nonCache.isEmpty ? 0 : nonCache.map(\.estimatedPromptTokens).reduce(0, +) / nonCache.count
+                    let avgOut = nonCache.isEmpty ? 0 : nonCache.map(\.estimatedOutputTokens).reduce(0, +) / nonCache.count
+                    HStack(spacing: 10) {
+                        Label("实测（最近 \(samples.count) 次）", systemImage: "gauge.with.dots.needle.50percent")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("均耗时 \(avgLatency)ms · 缓存命中 \(hitRate)% · 均估 \(avgPrompt)/\(avgOut) tokens")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Button("清空") {
+                            appState.clearCompletionTelemetry()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -757,6 +785,40 @@ struct SettingsView: View {
                 Text("支持选择单个 .md 文件或整个目录（自动清理 YAML frontmatter）；支持用外部编辑器修改本地笔记，App 通过 FSEvents 自动热重载。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("本地 MCP 服务（接入外部 AI 助手）") {
+                Text("暴露 6 项受控本地工具：混合检索、列出/只读笔记、追加不可变随记、以及向受保护笔记提交行内修改建议（严守安全阀，绝不直接覆写原文）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("复制 MCP 客户端配置 JSON") {
+                        let pkgPath = URL(fileURLWithPath: #filePath)
+                            .deletingLastPathComponent() // Views
+                            .deletingLastPathComponent() // HarnessNotesApp
+                            .deletingLastPathComponent() // harness-notes
+                            .appendingPathComponent("Packages/HarnessCore")
+                            .path
+                        var args = ["run", "--package-path", pkgPath, "harness-mcp", "--vault", appState.vaultPath]
+                        if appState.useExternalCacheIndex {
+                            args.append("--external-cache-index")
+                        }
+                        let argsJSON = args.map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: ", ")
+                        let snippet = """
+                        {
+                          "mcpServers": {
+                            "harness-notes": {
+                              "command": "swift",
+                              "args": [\(argsJSON)]
+                            }
+                          }
+                        }
+                        """
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(snippet, forType: .string)
+                        appState.showToast("已复制本地 MCP 配置 JSON")
+                    }
+                }
             }
 
             Section("示例数据") {

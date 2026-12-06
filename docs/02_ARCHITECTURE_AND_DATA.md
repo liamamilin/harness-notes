@@ -1,6 +1,6 @@
 # 02. 系统技术架构与数据规范设计
 
-> **可验证基准日期**：2026-12-05（与当前仓库 43 个 Swift 源码文件及 17/17 通过单测完全对齐）。
+> **可验证基准日期**：2026-12-06（与当前仓库 45 个 Swift 源码文件及 18/18 通过单测完全对齐）。
 
 ---
 
@@ -41,12 +41,13 @@ flowchart TB
 ## 2. 工程目录与模块边界（已验证源码清单）
 
 采用 **双层解耦结构**：
-- **`Packages/HarnessCore`**（纯 Swift 6 Package，依赖 `GRDB.swift` 7.12.1，不依赖 AppKit / SwiftUI，共 24 个源码文件）：
+- **`Packages/HarnessCore`**（纯 Swift 6 Package，依赖 `GRDB.swift` 7.12.1，不依赖 AppKit / SwiftUI，共 25 个核心源码文件 + `HarnessMCPServer` stdio 入口）：
   - `Models/`：`CoreModels.swift`（`RawEntry`、`AnchorDocument` 含 `sourceRawEntryID`、`AnchorSnapshot`、`DiffHunk`、`ChangeProposal`、`UserPolicy`、`ViewIntent`、`SteeringDiff`、`SearchHit`、`TopicCluster`、`SocraticInsight`、`GardeningRunReport`、`CompletionStyleProfile`、`CompletionSettings` 含 `enableVaultMemorySearch` 默认 `false`）
   - `Storage/`：`VaultManager.swift`、`RawStreamStore.swift`、`DatabaseManager.swift`、`AnchorStore.swift`、`PolicyStore.swift`、`BookmarkStore.swift`（含 `BookmarkFolder.parentID` 多级虚拟嵌套与防成环校验）、`DraftStore.swift`、`AssetStore.swift`、`VaultFileWatcher.swift`（`FSEvents`）、`MarkdownTransfer.swift`
   - `LLM/`：`LLMProvider.swift`（含 `FIMCompletionProvider` 协议与 `LLMRequestOptions.maxTokens`）、`OpenCodeGoProvider.swift`、`OllamaProvider.swift`（`/api/generate` FIM + `think: false`）、`CloudLLMProviders.swift`、`AppleNLEmbeddingProvider.swift`、`KeychainStore.swift`、`ModelRouter.swift`
-  - `Engine/`：`IngestionActor.swift`、`ViewCompilerActor.swift`、`GardeningActor.swift`、`AgentHarnessEngine.swift`、`InlineCompletionEngine.swift`（含双语识别、`isWordContinuationScalar` 词中守卫与 `InlineCompletionCache` actor）、`DemoVaultSeeder.swift`
-  - `Tests/HarnessCoreTests/HarnessCoreTests.swift`（17 项 Swift Testing 单测全绿）
+  - `Engine/`：`IngestionActor.swift`、`ViewCompilerActor.swift`、`GardeningActor.swift`、`AgentHarnessEngine.swift`、`InlineCompletionEngine.swift`（含双语识别、流式 `onPartial` 渐显、`isWordContinuationScalar` 词中守卫与 `InlineCompletionCache` actor）、`DemoVaultSeeder.swift`
+  - `MCP/`：`MCPServerEngine.swift`（JSON-RPC 2.0 协议路由 + 6 项受控本地工具与 Resources）+ `Sources/HarnessMCPServer/main.swift`（`harness-mcp` stdio 可执行入口）
+  - `Tests/HarnessCoreTests/HarnessCoreTests.swift`（18 项 Swift Testing 单测全绿）
 - **`HarnessNotesApp`**（macOS App Target，关闭 App Sandbox 以自由读写用户本地 Vault，共 19 个源码文件）：
   - 根状态与入口：`HarnessNotesApp.swift`、`AppState.swift`（`@MainActor @Observable`）
   - `AppKit/`：`MarkdownEditorView.swift`（统一高级编辑器 + 行内幽灵字渲染）、`LiveMarkdownStyler.swift`（实时排版与非当前行语法隐藏）、`QuickCapturePanel.swift`

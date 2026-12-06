@@ -14,6 +14,7 @@ struct BrowserTab: Identifiable, Hashable, Codable {
         case policy
         case bookmarksManager
         case gardeningHub
+        case externalFile(String)
     }
 
     let id: UUID
@@ -35,6 +36,7 @@ struct BrowserTab: Identifiable, Hashable, Codable {
         case .policy: return "slider.horizontal.3"
         case .bookmarksManager: return "bookmark"
         case .gardeningHub: return "leaf"
+        case .externalFile: return "doc.text"
         }
     }
 }
@@ -147,6 +149,43 @@ enum AIMentionTarget: Identifiable, Hashable, Codable {
         case .rawEntry: return "tray"
         }
     }
+}
+
+struct CompletionTelemetrySample: Identifiable, Hashable {
+    let id = UUID()
+    let timestamp: Date
+    let model: String
+    let styleName: String
+    let latencyMs: Int
+    let cacheHit: Bool
+    let estimatedPromptTokens: Int
+    let estimatedOutputTokens: Int
+}
+
+struct ImplicitPreferenceSuggestion: Identifiable, Hashable {
+    let id: UUID
+    let proposedRule: String
+    let evidence: String
+
+    init(id: UUID = UUID(), proposedRule: String, evidence: String) {
+        self.id = id
+        self.proposedRule = proposedRule
+        self.evidence = evidence
+    }
+}
+
+struct AmbientRelatedNote: Identifiable, Hashable {
+    enum Kind: Hashable {
+        case rawEntry(RawEntry)
+        case anchor(AnchorDocument)
+    }
+
+    let id: String
+    let kind: Kind
+    let title: String
+    let snippet: String
+    let matchBadge: String
+    let timestamp: Date
 }
 
 struct BookmarkFolderTreeItem: Identifiable, Hashable {
@@ -297,6 +336,24 @@ final class AppState {
     var searchHits: [SearchHit] = []
     var isSearching: Bool = false
 
+    // MARK: - 写作时零 Token 历史相关记录轻提示（Ambient Recall）
+    var ambientRelatedNotes: [AmbientRelatedNote] = []
+    private var ambientRecallTask: Task<Void, Never>?
+
+    // MARK: - 补全实测观测仪 & 隐式偏好演化
+    var completionTelemetry: [CompletionTelemetrySample] = []
+    var implicitPreferenceSuggestions: [ImplicitPreferenceSuggestion] = []
+    private var dismissedImplicitRules: Set<String> = []
+
+    // MARK: - 性能优化缓存（避免每次按键/光标移动全库正则扫描）
+    private static let vaultTagRegex = try? NSRegularExpression(pattern: #"(?:^|\s)#([\p{L}\p{N}_\-/]+)"#)
+    @ObservationIgnored private var cachedTagsFingerprint: (entryCount: Int, latestEntryID: UUID?, anchorCount: Int, anchorTotalChars: Int) = (-1, nil, -1, -1)
+    @ObservationIgnored private var cachedKnownVaultTags: [String] = []
+    @ObservationIgnored private var commandPaletteSearchTask: Task<Void, Never>?
+    @ObservationIgnored private var sidePanelRequestTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSidePanelPrompt: String = ""
+    private var recentlyClosedTabs: [(tab: BrowserTab, draft: String?)] = []
+
     // MARK: - 动态视图
     var selectedLayoutHint: LayoutHint = .outline
     var savedViews: [ViewIntent] = []
@@ -307,6 +364,7 @@ final class AppState {
     // MARK: - 锚点区 & Nimbalyst 行内 Diff 安全阀
     var anchors: [AnchorDocument] = []
     var anchorContents: [UUID: String] = [:]
+    var externalFileContents: [String: String] = [:]
     var proposals: [ChangeProposal] = []
 
     // MARK: - 个人认知宪法 & 后台园艺 (GardeningActor)
@@ -746,11 +804,205 @@ final class AppState {
         showToast("已恢复默认补全风格预设")
     }
 
+    /// 写作时零 Token 后台召回相关历史随记与受保护笔记（本地 FTS5 + Accelerate SIMD，<2ms，不调用 LLM）
+    func scheduleAmbientRelatedNotesRefresh(for text: String, excludingAnchorID: UUID? = nil) {
+        ambientRecallTask?.cancel()
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count >= 12 else {
+            if !ambientRelatedNotes.isEmpty {
+                ambientRelatedNotes = []
+            }
+            return
+        }
+        let querySeed = String(cleaned.suffix(180))
+        ambientRecallTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshAmbientRelatedNotesNow(querySeed: querySeed, excludingAnchorID: excludingAnchorID)
+        }
+    }
+
+    private func refreshAmbientRelatedNotesNow(querySeed: String, excludingAnchorID: UUID?) async {
+        var results: [AmbientRelatedNote] = []
+
+        // 1. 本地混合检索历史随记（零 Token、零网络）
+        if let ingestion {
+            let embedder = routerConfig.makeEmbeddingProvider()
+            let hits = (try? await ingestion.hybridSearch(
+                query: querySeed,
+                embeddingProvider: embedder,
+                embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                limit: 3
+            )) ?? []
+            for hit in hits {
+                let compact = hit.entry.content
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !compact.isEmpty else { continue }
+                // 避免把与当前正文完全相同的内容召回
+                if querySeed.contains(compact.prefix(40)) { continue }
+                let firstLine = hit.entry.content
+                    .components(separatedBy: .newlines)
+                    .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }?
+                    .replacingOccurrences(of: "#", with: "")
+                    .trimmingCharacters(in: .whitespaces) ?? "随记"
+                results.append(
+                    AmbientRelatedNote(
+                        id: "raw:\(hit.entry.id.uuidString)",
+                        kind: .rawEntry(hit.entry),
+                        title: String(firstLine.prefix(28)),
+                        snippet: String(compact.prefix(110)),
+                        matchBadge: hit.matchKind.badgeLabel,
+                        timestamp: hit.entry.createdAt
+                    )
+                )
+            }
+        }
+
+        // 2. 轻量匹配已有受保护笔记（排除当前正在编辑的笔记）
+        let lowerSeed = querySeed.lowercased()
+        for doc in anchors where doc.id != excludingAnchorID {
+            let lowerTitle = doc.title.lowercased()
+            let titleTokens = lowerTitle.split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).filter { $0.count >= 2 }
+            let matched = (!lowerTitle.isEmpty && lowerSeed.contains(lowerTitle))
+                || titleTokens.contains(where: { lowerSeed.contains($0) })
+            if matched {
+                let preview = (anchorContents[doc.id] ?? "")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                results.append(
+                    AmbientRelatedNote(
+                        id: "anchor:\(doc.id.uuidString)",
+                        kind: .anchor(doc),
+                        title: doc.title,
+                        snippet: preview.isEmpty ? "受保护笔记" : String(preview.prefix(110)),
+                        matchBadge: "笔记",
+                        timestamp: doc.updatedAt
+                    )
+                )
+            }
+            if results.count >= 4 { break }
+        }
+
+        ambientRelatedNotes = Array(results.prefix(4))
+    }
+
+    private func recordCompletionTelemetry(
+        model: String,
+        styleName: String,
+        latencyMs: Int,
+        cacheHit: Bool,
+        estimatedPromptTokens: Int,
+        estimatedOutputTokens: Int
+    ) {
+        completionTelemetry.append(
+            CompletionTelemetrySample(
+                timestamp: Date(),
+                model: model,
+                styleName: styleName,
+                latencyMs: latencyMs,
+                cacheHit: cacheHit,
+                estimatedPromptTokens: estimatedPromptTokens,
+                estimatedOutputTokens: estimatedOutputTokens
+            )
+        )
+        if completionTelemetry.count > 30 {
+            completionTelemetry.removeFirst(completionTelemetry.count - 30)
+        }
+    }
+
+    func clearCompletionTelemetry() {
+        completionTelemetry.removeAll()
+    }
+
+    /// 基于历史拒绝修改建议与视图调整记录，提炼可一键沉淀为长期偏好的隐式规则建议
+    func refreshImplicitPreferenceSuggestions() {
+        var candidates: [ImplicitPreferenceSuggestion] = []
+        let existingRules = Set(policy.styleRules + policy.clusteringRules)
+
+        // 1. 分析连续拒绝的修改建议模式
+        let rejectedHunks = proposals.flatMap(\.hunks).filter { $0.status == .rejected }
+        let rejectedLongRewrites = rejectedHunks.filter { $0.isReplacement && $0.proposedText.count > 80 }
+        if rejectedLongRewrites.count >= 2 {
+            let rule = "修改受保护笔记时优先做精准局部微调，避免大段重写原文"
+            if !existingRules.contains(rule) && !dismissedImplicitRules.contains(rule) {
+                candidates.append(
+                    ImplicitPreferenceSuggestion(
+                        proposedRule: rule,
+                        evidence: "检测到你已拒绝 \(rejectedLongRewrites.count) 次较长段落改写建议"
+                    )
+                )
+            }
+        }
+        let rejectedAppends = rejectedHunks.filter { !$0.isReplacement }
+        if rejectedAppends.count >= 2 {
+            let rule = "仅在补充实质性新观点或案例时才向受保护笔记追加段落，避免泛泛总结"
+            if !existingRules.contains(rule) && !dismissedImplicitRules.contains(rule) {
+                candidates.append(
+                    ImplicitPreferenceSuggestion(
+                        proposedRule: rule,
+                        evidence: "检测到你已拒绝 \(rejectedAppends.count) 次文末追加建议"
+                    )
+                )
+            }
+        }
+
+        // 2. 分析高频重复的视图调整意图
+        let steeringTexts = steeringHistory.map(\.userFeedback)
+        let conciseHits = steeringTexts.filter {
+            $0.contains("简短") || $0.contains("精简") || $0.contains("太长") || $0.contains("简洁")
+        }
+        if conciseHits.count >= 2 {
+            let rule = "输出保持高信息密度与简短句式，直接给结论，避免冗长铺垫"
+            if !existingRules.contains(rule) && !dismissedImplicitRules.contains(rule) {
+                candidates.append(
+                    ImplicitPreferenceSuggestion(
+                        proposedRule: rule,
+                        evidence: "你在 \(conciseHits.count) 次视图调整中反复要求更精简"
+                    )
+                )
+            }
+        }
+
+        let bilingualHits = steeringTexts.filter {
+            $0.contains("英文") || $0.contains("双语") || $0.lowercased().contains("english")
+        }
+        if bilingualHits.count >= 2 {
+            let rule = "涉及英文概念或学习笔记时保留原词与双语对照"
+            if !existingRules.contains(rule) && !dismissedImplicitRules.contains(rule) {
+                candidates.append(
+                    ImplicitPreferenceSuggestion(
+                        proposedRule: rule,
+                        evidence: "你在 \(bilingualHits.count) 次视图调整中提及英文/双语要求"
+                    )
+                )
+            }
+        }
+
+        implicitPreferenceSuggestions = candidates
+    }
+
+    func acceptImplicitPreferenceSuggestion(_ suggestion: ImplicitPreferenceSuggestion) async {
+        if !policy.styleRules.contains(suggestion.proposedRule) {
+            policy.styleRules.append(suggestion.proposedRule)
+            await savePolicy()
+        }
+        dismissedImplicitRules.insert(suggestion.proposedRule)
+        implicitPreferenceSuggestions.removeAll { $0.id == suggestion.id }
+        showToast("已沉淀为长期 AI 偏好规则")
+    }
+
+    func dismissImplicitPreferenceSuggestion(_ suggestion: ImplicitPreferenceSuggestion) {
+        dismissedImplicitRules.insert(suggestion.proposedRule)
+        implicitPreferenceSuggestions.removeAll { $0.id == suggestion.id }
+    }
+
     func requestInlineCompletion(
         prefix: String,
         suffix: String,
         documentTitle: String?,
-        manualTrigger: Bool
+        manualTrigger: Bool,
+        onPartial: (@MainActor (String) -> Void)? = nil
     ) async -> String? {
         let style = completionSettings.activeStyle
         let route = routerConfig.fastRoute
@@ -765,9 +1017,18 @@ final class AppState {
                model: route.model,
                memoryEnabled: useMemory
            ) {
+            recordCompletionTelemetry(
+                model: route.model,
+                styleName: style.name,
+                latencyMs: 0,
+                cacheHit: true,
+                estimatedPromptTokens: 0,
+                estimatedOutputTokens: 0
+            )
             return cached
         }
 
+        let startDate = Date()
         let provider = routerConfig.makeLLMProvider(for: route)
 
         var recalled: [RawEntry] = []
@@ -800,7 +1061,19 @@ final class AppState {
             maxOutputTokens: completionSettings.maxOutputTokens
         )
         do {
-            let suggestion = try await engine.complete(request: req, provider: provider, model: route.model)
+            let partialHandler: (@Sendable (String) async -> Void)? = onPartial.map { cb in
+                { @Sendable partial in
+                    await MainActor.run {
+                        cb(partial)
+                    }
+                }
+            }
+            let suggestion = try await engine.complete(
+                request: req,
+                provider: provider,
+                model: route.model,
+                onPartial: partialHandler
+            )
             guard !suggestion.isEmpty else {
                 if manualTrigger {
                     showToast("当前模型未返回补全内容，可重试或切换模型")
@@ -815,6 +1088,17 @@ final class AppState {
                 model: route.model,
                 memoryEnabled: useMemory
             )
+            let latencyMs = max(1, Int(Date().timeIntervalSince(startDate) * 1000))
+            let estPrompt = min(completionSettings.maxPromptTokens, InlineCompletionEngine.estimateTokens(prefix) + InlineCompletionEngine.estimateTokens(suffix) + 180)
+            let estOut = InlineCompletionEngine.estimateTokens(suggestion)
+            recordCompletionTelemetry(
+                model: route.model,
+                styleName: style.name,
+                latencyMs: latencyMs,
+                cacheHit: false,
+                estimatedPromptTokens: estPrompt,
+                estimatedOutputTokens: estOut
+            )
             return suggestion
         } catch {
             if manualTrigger {
@@ -824,12 +1108,17 @@ final class AppState {
         }
     }
 
-    /// Vault 中已使用过的全部标签（供 `#` 自动补全使用，按出现频次降序）
+    /// Vault 中已使用过的全部标签（供 `#` 自动补全使用，按出现频次降序；带 O(1) 指纹缓存避免每次按键全库扫描）
     var knownVaultTags: [String] {
+        let totalAnchorChars = anchorContents.values.reduce(0) { $0 + $1.utf16.count }
+        let fp = (entries.count, entries.first?.id, anchors.count, totalAnchorChars)
+        if fp == cachedTagsFingerprint {
+            return cachedKnownVaultTags
+        }
         var counts: [String: Int] = [:]
-        let regex = try? NSRegularExpression(pattern: #"(?:^|\s)#([\p{L}\p{N}_\-/]+)"#)
+        let regex = Self.vaultTagRegex
         let texts: [String] = entries.map(\.content) + Array(anchorContents.values)
-        for text in texts {
+        for text in texts where text.contains("#") {
             let ns = text as NSString
             if let matches = regex?.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
                 for m in matches {
@@ -840,12 +1129,15 @@ final class AppState {
                 }
             }
         }
-        return counts
+        let sorted = counts
             .sorted { lhs, rhs in
                 if lhs.value != rhs.value { return lhs.value > rhs.value }
                 return lhs.key < rhs.key
             }
             .map(\.key)
+        cachedTagsFingerprint = fp
+        cachedKnownVaultTags = sorted
+        return sorted
     }
 
     /// 供 `[[` 双向引用补全使用的候选目标（受保护笔记 + 自动主题）
@@ -1015,6 +1307,12 @@ final class AppState {
                             if let draftText = draftsByTabID[tab.id] {
                                 copy.title = Self.draftTitle(from: draftText)
                             }
+                            return copy
+                        case .externalFile(let path):
+                            guard FileManager.default.fileExists(atPath: path),
+                                  let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+                            externalFileContents[path] = text
+                            copy.title = URL(fileURLWithPath: path).lastPathComponent
                             return copy
                         default:
                             return copy
@@ -1306,6 +1604,10 @@ final class AppState {
 
     func selectTab(_ id: UUID, recordHistory: Bool = true) {
         guard tabs.contains(where: { $0.id == id }) else { return }
+        if activeTabID != id {
+            ambientRecallTask?.cancel()
+            ambientRelatedNotes = []
+        }
         activeTabID = id
         if recordHistory {
             if historyCursor < tabHistory.count - 1 {
@@ -1387,10 +1689,78 @@ final class AppState {
         selectTab(tab.id)
     }
 
+    // MARK: - 原位打开外部 Markdown 文件（不复制进 Vault，直接读写原路径）
+
+    func openExternalMarkdownFileWithPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "原位打开"
+        panel.message = "直接原位打开本地 Markdown 文件编辑并保存回原路径（不会复制进 Vault）"
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                openExternalMarkdownFile(at: url)
+            }
+        }
+    }
+
+    func openExternalMarkdownFile(at url: URL) {
+        let standardized = url.standardizedFileURL
+        guard standardized.isFileURL else { return }
+        let path = standardized.path
+        do {
+            let content = try String(contentsOf: standardized, encoding: .utf8)
+            externalFileContents[path] = content
+            if let existing = tabs.first(where: { $0.kind == .externalFile(path) }) {
+                selectTab(existing.id)
+                return
+            }
+            let title = standardized.lastPathComponent
+            let tab = BrowserTab(kind: .externalFile(path), title: title)
+            tabs.append(tab)
+            selectTab(tab.id)
+        } catch {
+            lastErrorMessage = "无法打开外部文件「\(standardized.lastPathComponent)」：\(error.localizedDescription)"
+        }
+    }
+
+    func saveExternalFile(path: String, content: String, isAutoSave: Bool = false) {
+        let url = URL(fileURLWithPath: path)
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            externalFileContents[path] = content
+            if !isAutoSave {
+                showToast("已保存到原文件：\(url.lastPathComponent)")
+            }
+        } catch {
+            lastErrorMessage = "保存外部文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    func reloadExternalFile(path: String) {
+        let url = URL(fileURLWithPath: path)
+        do {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            externalFileContents[path] = content
+            showToast("已从磁盘重新加载 \(url.lastPathComponent)")
+        } catch {
+            lastErrorMessage = "重新加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    func revealExternalFileInFinder(path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
     func closeTab(_ id: UUID) {
         guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        tabs.remove(at: idx)
-        draftsByTabID.removeValue(forKey: id)
+        let removedTab = tabs.remove(at: idx)
+        let removedDraft = draftsByTabID.removeValue(forKey: id)
+        recentlyClosedTabs.append((tab: removedTab, draft: removedDraft))
+        if recentlyClosedTabs.count > 10 {
+            recentlyClosedTabs.removeFirst(recentlyClosedTabs.count - 10)
+        }
         referencedTabIDs.remove(id)
         scheduleDraftAutoSave()
         if activeTabID == id {
@@ -1398,6 +1768,52 @@ final class AppState {
             selectTab(tabs[nextIdx].id, recordHistory: false)
         } else {
             persistWorkspaceTabs()
+        }
+    }
+
+    var canReopenClosedTab: Bool {
+        !recentlyClosedTabs.isEmpty
+    }
+
+    func reopenLastClosedTab() {
+        guard let last = recentlyClosedTabs.popLast() else { return }
+        if let existing = tabs.first(where: { $0.kind == last.tab.kind && last.tab.kind != .write }) {
+            selectTab(existing.id)
+            return
+        }
+        tabs.append(last.tab)
+        if let draft = last.draft, !draft.isEmpty {
+            draftsByTabID[last.tab.id] = draft
+            scheduleDraftAutoSave()
+        }
+        selectTab(last.tab.id)
+    }
+
+    func closeOtherTabs(keeping id: UUID) {
+        guard tabs.count > 1, let target = tabs.first(where: { $0.id == id }) else { return }
+        for tab in tabs where tab.id != id {
+            let draft = draftsByTabID.removeValue(forKey: tab.id)
+            recentlyClosedTabs.append((tab: tab, draft: draft))
+            referencedTabIDs.remove(tab.id)
+        }
+        if recentlyClosedTabs.count > 10 {
+            recentlyClosedTabs.removeFirst(recentlyClosedTabs.count - 10)
+        }
+        tabs = [target]
+        scheduleDraftAutoSave()
+        selectTab(target.id, recordHistory: false)
+    }
+
+    /// Chrome 级 `⌘1`–`⌘9` 快捷切标签（`⌘9` 固定切至最后一个标签）
+    func selectTabAtShortcutIndex(_ oneBasedIndex: Int) {
+        guard !tabs.isEmpty else { return }
+        if oneBasedIndex == 9 {
+            if let last = tabs.last { selectTab(last.id) }
+            return
+        }
+        let idx = oneBasedIndex - 1
+        if tabs.indices.contains(idx) {
+            selectTab(tabs[idx].id)
         }
     }
 
@@ -1699,18 +2115,29 @@ final class AppState {
 
     func updateCommandPaletteQuery(_ query: String) async {
         commandPaletteQuery = query
+        commandPaletteSearchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let ingestion else {
             commandPaletteHits = []
             return
         }
         let embedder = routerConfig.makeEmbeddingProvider()
-        commandPaletteHits = (try? await ingestion.hybridSearch(
-            query: trimmed,
-            embeddingProvider: embedder,
-            embeddingModelKey: routerConfig.activeEmbeddingModelKey,
-            limit: 8
-        )) ?? []
+        let embeddingModelKey = routerConfig.activeEmbeddingModelKey
+        commandPaletteSearchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self else { return }
+            let hits = (try? await ingestion.hybridSearch(
+                query: trimmed,
+                embeddingProvider: embedder,
+                embeddingModelKey: embeddingModelKey,
+                limit: 8
+            )) ?? []
+            guard !Task.isCancelled else { return }
+            let currentTrimmed = self.commandPaletteQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if currentTrimmed == trimmed {
+                self.commandPaletteHits = hits
+            }
+        }
     }
 
     // MARK: - 写入原始流 & Hybrid 检索
@@ -2032,9 +2459,53 @@ final class AppState {
 
     // MARK: - 右侧「Harness AI」统一 Agentic 入口（15 项受安全阀约束的应用操作工具）
 
+    func submitSidePanelMessage() {
+        guard !isSidePanelBusy else { return }
+        let trimmed = sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastSidePanelPrompt = trimmed
+        sidePanelRequestTask?.cancel()
+        sidePanelRequestTask = Task { [weak self] in
+            await self?.sendSidePanelMessage()
+        }
+    }
+
+    func stopSidePanelGeneration() {
+        guard isSidePanelBusy || sidePanelRequestTask != nil else { return }
+        sidePanelRequestTask?.cancel()
+        sidePanelRequestTask = nil
+        isSidePanelBusy = false
+        if let lastIdx = sidePanelMessages.indices.last,
+           sidePanelMessages[lastIdx].sender == .assistant {
+            if sidePanelMessages[lastIdx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sidePanelMessages[lastIdx].text = "（已停止生成）"
+            }
+            persistCurrentChatSession()
+        }
+    }
+
+    func retryLastSidePanelMessage() {
+        guard !isSidePanelBusy else { return }
+        let fallbackUserText = sidePanelMessages.last(where: { $0.sender == .user })?.text
+            .components(separatedBy: "\n（引用：").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let target = !lastSidePanelPrompt.isEmpty ? lastSidePanelPrompt : fallbackUserText
+        guard !target.isEmpty else { return }
+        if let last = sidePanelMessages.last, last.sender == .assistant {
+            sidePanelMessages.removeLast()
+        }
+        if let last = sidePanelMessages.last, last.sender == .user {
+            sidePanelMessages.removeLast()
+        }
+        sidePanelInput = target
+        submitSidePanelMessage()
+    }
+
     func sendSidePanelMessage() async {
+        guard !isSidePanelBusy else { return }
         let prompt = sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        lastSidePanelPrompt = prompt
         sidePanelInput = ""
         sidePanelSection = .chat
 
@@ -2143,17 +2614,25 @@ final class AppState {
                 }
             }
             persistCurrentChatSession()
+        } catch is CancellationError {
+            if let idx = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }),
+               sidePanelMessages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sidePanelMessages[idx].text = "（已停止生成）"
+            }
+            persistCurrentChatSession()
         } catch {
             if let idx = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) {
                 sidePanelMessages[idx].text = "执行失败：\(error.localizedDescription)"
             }
             persistCurrentChatSession()
         }
+        sidePanelRequestTask = nil
     }
 
     // MARK: - 会话历史管理、@ 跨文档提及与 Agent 操作视觉高亮
 
     func startNewChatSession() {
+        stopSidePanelGeneration()
         persistCurrentChatSession()
         activeChatSessionID = UUID()
         sidePanelMessages = []
@@ -2163,10 +2642,12 @@ final class AppState {
     }
 
     func selectChatSession(_ sessionID: UUID) {
+        stopSidePanelGeneration()
         persistCurrentChatSession()
         guard let target = chatSessions.first(where: { $0.id == sessionID }) else { return }
         activeChatSessionID = target.id
         sidePanelMessages = target.messages
+        attachedMentions = []
         sidePanelSection = .chat
     }
 
@@ -2378,6 +2859,11 @@ final class AppState {
             activeDesc = "所有书签管理页"
         case .policy:
             activeDesc = "AI 偏好设置页"
+        case .externalFile(let path):
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            activeAnchorTitle = name
+            activeAnchorPreview = externalFileContents[path]
+            activeDesc = "外部本地文件「\(name)」（原位编辑：\(path)）"
         }
 
         let tabSummaries: [HarnessWorkspaceSnapshot.TabSummary] = tabs.map { tab in
@@ -2390,6 +2876,7 @@ final class AppState {
             case .gardeningHub: kindLabel = "整理"
             case .bookmarksManager: kindLabel = "书签"
             case .policy: kindLabel = "偏好"
+            case .externalFile: kindLabel = "外部文件"
             }
             return HarnessWorkspaceSnapshot.TabSummary(
                 title: tab.title,
@@ -3082,6 +3569,30 @@ final class AppState {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(markdown, forType: .string)
         showToast("已复制 Markdown 到剪贴板")
+    }
+
+    func copyRichTextToPasteboard(_ markdown: String) {
+        let html = MarkdownInlinePatcher.markdownToRichHTML(markdown)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if let htmlData = html.data(using: .utf8) {
+            pb.setData(htmlData, forType: .html)
+            if let attr = try? NSAttributedString(
+                data: htmlData,
+                options: [
+                    .documentType: NSAttributedString.DocumentType.html,
+                    .characterEncoding: String.Encoding.utf8.rawValue
+                ],
+                documentAttributes: nil
+            ), let rtfData = try? attr.data(
+                from: NSRange(location: 0, length: attr.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            ) {
+                pb.setData(rtfData, forType: .rtf)
+            }
+        }
+        pb.setString(markdown, forType: .string)
+        showToast("已复制为富文本（可直接粘贴至飞书/邮件）")
     }
 
     // MARK: - 锚点文档写作、自动保存、选中即 AI 改写与版本历史

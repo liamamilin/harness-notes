@@ -143,10 +143,14 @@ struct AISidePanelView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onChange(of: appState.sidePanelMessages.count) { _, _ in
                     if let last = appState.sidePanelMessages.last {
-                        withAnimation {
+                        withAnimation(.easeOut(duration: 0.16)) {
                             proxy.scrollTo(last.id, anchor: .bottom)
                         }
                     }
+                }
+                .onChange(of: appState.sidePanelMessages.last?.text.utf16.count ?? 0) { _, _ in
+                    guard appState.isSidePanelBusy, let last = appState.sidePanelMessages.last else { return }
+                    proxy.scrollTo(last.id, anchor: .bottom)
                 }
             }
 
@@ -239,7 +243,7 @@ struct AISidePanelView: View {
                         .lineLimit(1...5)
                         .font(.system(size: 13))
                         .onSubmit {
-                            Task { await appState.sendSidePanelMessage() }
+                            appState.submitSidePanelMessage()
                         }
 
                     // 3. 底部功能栏：左侧 `+` 快速附加，右侧 `自动/仅对话` 模式切换 + 发送
@@ -333,19 +337,32 @@ struct AISidePanelView: View {
                         .fixedSize()
                         .help(appState.aiAgentMode.subtitle)
 
-                        Button {
-                            Task { await appState.sendSidePanelMessage() }
-                        } label: {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 20))
+                        if appState.isSidePanelBusy {
+                            Button {
+                                appState.stopSidePanelGeneration()
+                            } label: {
+                                Image(systemName: "stop.circle.fill")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(.red.opacity(0.85))
+                            }
+                            .buttonStyle(.plain)
+                            .help("停止生成")
+                        } else {
+                            Button {
+                                appState.submitSidePanelMessage()
+                            } label: {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.system(size: 20))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(
+                                appState.sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? Color.primary.opacity(0.2)
+                                    : Color.primary.opacity(0.88)
+                            )
+                            .disabled(appState.sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .help("发送 (↩)")
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(
-                            appState.sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? Color.primary.opacity(0.2)
-                                : Color.primary.opacity(0.88)
-                        )
-                        .disabled(appState.sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || appState.isSidePanelBusy)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -461,7 +478,7 @@ struct AISidePanelView: View {
                 ForEach(appState.dynamicContextualSuggestions, id: \.self) { prompt in
                     Button {
                         appState.sidePanelInput = prompt
-                        Task { await appState.sendSidePanelMessage() }
+                        appState.submitSidePanelMessage()
                     } label: {
                         HStack(spacing: 6) {
                             Text(prompt)
@@ -575,15 +592,40 @@ struct AISidePanelView: View {
                 }
             }
 
-            if let intentQuery = msg.promotableIntentQuery, !msg.text.isEmpty, !appState.isSidePanelBusy {
-                Button {
-                    Task { await appState.compileIntentInNewTab(query: intentQuery) }
-                } label: {
-                    Label("打开为独立 AI 视图", systemImage: "arrow.up.right.square")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+            if msg.sender == .assistant, !msg.text.isEmpty, !appState.isSidePanelBusy {
+                HStack(spacing: 12) {
+                    Button {
+                        appState.copyMarkdownToPasteboard(msg.text)
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+
+                    if msg.id == appState.sidePanelMessages.last?.id,
+                       (msg.text.hasPrefix("执行失败：") || msg.text == "（已停止生成）") {
+                        Button {
+                            appState.retryLastSidePanelMessage()
+                        } label: {
+                            Label("重试", systemImage: "arrow.clockwise")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let intentQuery = msg.promotableIntentQuery {
+                        Button {
+                            Task { await appState.compileIntentInNewTab(query: intentQuery) }
+                        } label: {
+                            Label("打开为独立 AI 视图", systemImage: "arrow.up.right.square")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
                 .padding(.horizontal, 4)
             }
         }

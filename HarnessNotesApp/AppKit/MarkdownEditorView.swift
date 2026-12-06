@@ -56,7 +56,7 @@ struct MarkdownEditorView: View {
     var onSelectionStatsChange: ((Int) -> Void)? = nil
     var onOpenWikiLink: ((String) -> Void)? = nil
     var onCloseOutline: (() -> Void)? = nil
-    var onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool) async -> String?)? = nil
+    var onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool, _ onPartial: @escaping @MainActor (String) -> Void) async -> String?)? = nil
 
     @StateObject private var controller = MarkdownEditorController()
     @State private var slashState: SlashTriggerState?
@@ -68,7 +68,7 @@ struct MarkdownEditorView: View {
     @State private var lightboxItem: (url: URL, title: String)?
 
     private var extractedImages: [ExtractedMarkdownImage] {
-        guard resolveAssetURL != nil else { return [] }
+        guard resolveAssetURL != nil, text.contains("![") else { return [] }
         return MarkdownImageExtractor.extract(from: text)
     }
 
@@ -345,7 +345,7 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
     let onCommandEnter: (() -> Void)?
     let onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)?
     let onOpenWikiLink: ((String) -> Void)?
-    let onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool) async -> String?)?
+    let onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool, _ onPartial: @escaping @MainActor (String) -> Void) async -> String?)?
     let onSlashStateChange: (SlashTriggerState?) -> Void
     let onCompletionStateChange: (InlineCompletionState?) -> Void
     let onPickerNavigate: (Int) -> Void
@@ -456,7 +456,8 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         controller.textView = textView
         wireCallbacks(on: textView, coordinator: context.coordinator)
 
-        if textView.string != text {
+        if context.coordinator.lastCommittedString != text, textView.string != text {
+            context.coordinator.lastCommittedString = text
             textView.string = text
             LiveMarkdownStyler.apply(to: textView, preferences: preferences)
             textView.needsDisplay = true
@@ -500,7 +501,29 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         private var lastActiveLineRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private var lastActiveParagraphRange: NSRange = NSRange(location: NSNotFound, length: 0)
         private var completionTask: Task<Void, Never>?
-        private var lastCommittedString: String = ""
+        var lastCommittedString: String = ""
+        private var lastReportedCaretOffset: Int = -1
+        private var isSlashActive: Bool = false
+        private var isCompletionActive: Bool = false
+        private var isBubbleActive: Bool = false
+
+        private func setSlashState(_ state: SlashTriggerState?) {
+            if state == nil, !isSlashActive { return }
+            isSlashActive = (state != nil)
+            parent.onSlashStateChange(state)
+        }
+
+        private func setCompletionState(_ state: InlineCompletionState?) {
+            if state == nil, !isCompletionActive { return }
+            isCompletionActive = (state != nil)
+            parent.onCompletionStateChange(state)
+        }
+
+        private func setBubbleState(_ state: SelectionBubbleState?) {
+            if state == nil, !isBubbleActive { return }
+            isBubbleActive = (state != nil)
+            parent.onSelectionBubbleChange(state)
+        }
 
         init(_ parent: MarkdownTextViewRepresentable) {
             self.parent = parent
@@ -511,9 +534,9 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         }
 
         @objc func clipViewDidScroll(_ notification: Notification) {
-            parent.onSelectionBubbleChange(nil)
-            parent.onSlashStateChange(nil)
-            parent.onCompletionStateChange(nil)
+            setBubbleState(nil)
+            setSlashState(nil)
+            setCompletionState(nil)
         }
 
         func textDidChange(_ notification: Notification) {
@@ -539,15 +562,18 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             let previousString = lastCommittedString
             lastCommittedString = newString
 
-            // 若用户刚刚键入的字符恰好与当前幽灵字开头一致，则平滑吞并前缀而非闪烁消失
+            // 若用户刚刚键入的字符恰好与当前幽灵字开头一致，则平滑吞并前缀而非闪烁消失（使用 O(1) UTF-16 长度与 NSRange 对齐）
+            let nsNew = newString as NSString
+            let nsPrev = previousString as NSString
             if !textView.ghostText.isEmpty,
-               newString.count > previousString.count,
+               nsNew.length > nsPrev.length,
                textView.selectedRange().length == 0 {
-                let insertedCount = newString.count - previousString.count
+                let insertedLen = nsNew.length - nsPrev.length
                 let selLoc = textView.selectedRange().location
-                if selLoc == textView.ghostAnchorOffset + insertedCount,
-                   let insertedRange = Range(NSRange(location: textView.ghostAnchorOffset, length: insertedCount), in: newString) {
-                    let typed = String(newString[insertedRange])
+                if selLoc == textView.ghostAnchorOffset + insertedLen,
+                   textView.ghostAnchorOffset >= 0,
+                   textView.ghostAnchorOffset + insertedLen <= nsNew.length {
+                    let typed = nsNew.substring(with: NSRange(location: textView.ghostAnchorOffset, length: insertedLen))
                     if textView.ghostText.hasPrefix(typed) {
                         let remaining = String(textView.ghostText.dropFirst(typed.count))
                         if remaining.isEmpty {
@@ -570,24 +596,31 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             recordActiveRanges(in: textView)
             textView.needsDisplay = true
             textView.centerCaretIfTypewriterMode()
-            parent.onCaretOffsetChange(textView.selectedRange().location)
+            let caretLoc = textView.selectedRange().location
+            if parent.preferences.showOutline, caretLoc != lastReportedCaretOffset {
+                lastReportedCaretOffset = caretLoc
+                parent.onCaretOffsetChange(caretLoc)
+            }
 
             let slashTriggered = evaluateSlashTrigger(in: textView)
             let hasCompletionPopup: Bool
             if !slashTriggered {
                 hasCompletionPopup = evaluateInlineCompletion(in: textView)
             } else {
-                parent.onCompletionStateChange(nil)
+                setCompletionState(nil)
                 hasCompletionPopup = false
             }
-            parent.onSelectionBubbleChange(nil)
+            setBubbleState(nil)
 
-            // 调度防抖自动幽灵字补全
-            if !slashTriggered && !hasCompletionPopup && textView.ghostText.isEmpty {
+            // 调度防抖自动幽灵字补全（仅在新增输入时自动触发，删字期间静默不打扰）
+            let isDeletion = nsNew.length < nsPrev.length
+            if !isDeletion && !slashTriggered && !hasCompletionPopup && textView.ghostText.isEmpty {
                 scheduleAutoInlineCompletion(in: textView)
-            } else if slashTriggered || hasCompletionPopup {
+            } else if isDeletion || slashTriggered || hasCompletionPopup {
                 completionTask?.cancel()
-                textView.clearGhostText()
+                if slashTriggered || hasCompletionPopup {
+                    textView.clearGhostText()
+                }
             }
         }
 
@@ -604,7 +637,10 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             if !textView.ghostText.isEmpty && (sel.length > 0 || sel.location != textView.ghostAnchorOffset) {
                 textView.clearGhostText()
             }
-            parent.onCaretOffsetChange(sel.location)
+            if parent.preferences.showOutline, sel.location != lastReportedCaretOffset {
+                lastReportedCaretOffset = sel.location
+                parent.onCaretOffsetChange(sel.location)
+            }
 
             // 当开启按行隐藏语法或段落专注模式，且光标切换到新行/新段时重刷样式
             if (parent.preferences.hideSyntaxOnInactiveLines || parent.preferences.focusMode),
@@ -630,7 +666,7 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             if !slashTriggered {
                 _ = evaluateInlineCompletion(in: textView)
             } else {
-                parent.onCompletionStateChange(nil)
+                setCompletionState(nil)
             }
             evaluateSelectionBubble(in: textView)
         }
@@ -696,7 +732,14 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             }
 
             completionTask = Task { [weak textView] in
-                let suggestion = await requestFn(prefix, suffix, manual)
+                let suggestion = await requestFn(prefix, suffix, manual) { partial in
+                    guard let textView,
+                          !Task.isCancelled,
+                          !textView.hasMarkedText(),
+                          textView.string == capturedText,
+                          textView.selectedRange() == NSRange(location: capturedOffset, length: 0) else { return }
+                    textView.setGhostText(partial, atOffset: capturedOffset)
+                }
                 await MainActor.run {
                     guard let textView else { return }
                     textView.isLoadingGhostText = false
@@ -732,39 +775,39 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         @discardableResult
         private func evaluateSlashTrigger(in textView: HarnessTextView) -> Bool {
             guard textView.isEditable, !textView.hasMarkedText() else {
-                parent.onSlashStateChange(nil)
+                setSlashState(nil)
                 return false
             }
             let sel = textView.selectedRange()
             guard sel.length == 0 else {
-                parent.onSlashStateChange(nil)
+                setSlashState(nil)
                 return false
             }
             let ns = textView.string as NSString
             guard sel.location <= ns.length else {
-                parent.onSlashStateChange(nil)
+                setSlashState(nil)
                 return false
             }
             let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
             let prefixLen = sel.location - lineRange.location
             guard prefixLen > 0 else {
-                parent.onSlashStateChange(nil)
+                setSlashState(nil)
                 return false
             }
             let beforeCaret = ns.substring(with: NSRange(location: lineRange.location, length: prefixLen))
             guard let slashIdx = beforeCaret.lastIndex(of: "/") else {
-                parent.onSlashStateChange(nil)
+                setSlashState(nil)
                 return false
             }
             let query = String(beforeCaret[beforeCaret.index(after: slashIdx)...])
             if query.contains(" ") || query.contains("\t") || query.count > 16 {
-                parent.onSlashStateChange(nil)
+                setSlashState(nil)
                 return false
             }
             let beforeSlash = beforeCaret[..<slashIdx]
             let validTriggerPosition = beforeSlash.isEmpty || beforeSlash.last == " " || beforeSlash.last == "\t"
             guard validTriggerPosition else {
-                parent.onSlashStateChange(nil)
+                setSlashState(nil)
                 return false
             }
 
@@ -774,35 +817,35 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                 length: sel.location - (lineRange.location + slashOffsetInLine)
             )
             if let rect = textView.rectInScrollView(forCharacterRange: NSRange(location: sel.location, length: 0)) {
-                parent.onSlashStateChange(
+                setSlashState(
                     SlashTriggerState(query: query, replaceRange: replaceRange, anchorRect: rect)
                 )
                 return true
             }
-            parent.onSlashStateChange(nil)
+            setSlashState(nil)
             return false
         }
 
         @discardableResult
         private func evaluateInlineCompletion(in textView: HarnessTextView) -> Bool {
             guard textView.isEditable, !textView.hasMarkedText() else {
-                parent.onCompletionStateChange(nil)
+                setCompletionState(nil)
                 return false
             }
             let sel = textView.selectedRange()
             guard sel.length == 0 else {
-                parent.onCompletionStateChange(nil)
+                setCompletionState(nil)
                 return false
             }
             let ns = textView.string as NSString
             guard sel.location <= ns.length else {
-                parent.onCompletionStateChange(nil)
+                setCompletionState(nil)
                 return false
             }
             let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
             let prefixLen = sel.location - lineRange.location
             guard prefixLen > 0 else {
-                parent.onCompletionStateChange(nil)
+                setCompletionState(nil)
                 return false
             }
             let beforeCaret = ns.substring(with: NSRange(location: lineRange.location, length: prefixLen))
@@ -815,7 +858,7 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                     let startOffset = lineRange.location + (beforeOpen as NSString).length
                     let replaceRange = NSRange(location: startOffset, length: sel.location - startOffset)
                     if let rect = textView.rectInScrollView(forCharacterRange: NSRange(location: sel.location, length: 0)) {
-                        parent.onCompletionStateChange(
+                        setCompletionState(
                             InlineCompletionState(kind: .wikiLink, query: query, replaceRange: replaceRange, anchorRect: rect)
                         )
                         return true
@@ -833,7 +876,7 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                     let startOffset = lineRange.location + (String(beforeHash) as NSString).length
                     let replaceRange = NSRange(location: startOffset, length: sel.location - startOffset)
                     if let rect = textView.rectInScrollView(forCharacterRange: NSRange(location: sel.location, length: 0)) {
-                        parent.onCompletionStateChange(
+                        setCompletionState(
                             InlineCompletionState(kind: .tag, query: query, replaceRange: replaceRange, anchorRect: rect)
                         )
                         return true
@@ -841,32 +884,32 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
                 }
             }
 
-            parent.onCompletionStateChange(nil)
+            setCompletionState(nil)
             return false
         }
 
         private func evaluateSelectionBubble(in textView: HarnessTextView) {
             guard textView.isEditable, !textView.hasMarkedText() else {
-                parent.onSelectionBubbleChange(nil)
+                setBubbleState(nil)
                 return
             }
             let sel = textView.selectedRange()
             guard sel.length > 0 else {
-                parent.onSelectionBubbleChange(nil)
+                setBubbleState(nil)
                 return
             }
             let ns = textView.string as NSString
             guard NSMaxRange(sel) <= ns.length else {
-                parent.onSelectionBubbleChange(nil)
+                setBubbleState(nil)
                 return
             }
             let selectedText = ns.substring(with: sel).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !selectedText.isEmpty,
                   let rect = textView.rectInScrollView(forCharacterRange: sel) else {
-                parent.onSelectionBubbleChange(nil)
+                setBubbleState(nil)
                 return
             }
-            parent.onSelectionBubbleChange(
+            setBubbleState(
                 SelectionBubbleState(selectedText: selectedText, selectedRange: sel, anchorRect: rect)
             )
         }
@@ -925,6 +968,18 @@ final class HarnessTextView: NSTextView {
         clearGhostText()
         replaceTextWithUndo(in: sel, with: accepted)
         setSelectedRange(NSRange(location: sel.location + (accepted as NSString).length, length: 0))
+    }
+
+    /// 精准控制光标竖线高度，只贴合当前字符字高，避免把 paragraphStyle.lineSpacing 拖进光标里显得过长
+    override func drawInsertionPoint(in rect: NSRect, color: NSColor, turnedOn flag: Bool) {
+        let currentFont = (typingAttributes[.font] as? NSFont)
+            ?? LiveMarkdownStyler.makeBaseFont(family: preferences.fontFamily, size: CGFloat(preferences.fontSize))
+        let naturalHeight = ceil(currentFont.ascender - currentFont.descender + currentFont.leading) + 2
+        var adjusted = rect
+        if adjusted.height > naturalHeight {
+            adjusted.size.height = naturalHeight
+        }
+        super.drawInsertionPoint(in: adjusted, color: color, turnedOn: flag)
     }
 
     func acceptNextGhostClause() {
@@ -1101,16 +1156,17 @@ final class HarnessTextView: NSTextView {
         guard sel.length == 0, sel.location == ghostAnchorOffset else { return }
 
         let caretPos = caretDrawingGeometry(at: sel.location, layoutManager: layoutManager, textContainer: textContainer)
-        let baseFont = LiveMarkdownStyler.makeBaseFont(
+        let activeFont = (typingAttributes[.font] as? NSFont) ?? LiveMarkdownStyler.makeBaseFont(
             family: preferences.fontFamily,
             size: CGFloat(preferences.fontSize),
             weight: .regular
         )
+        let naturalFontHeight = ceil(activeFont.ascender - activeFont.descender + activeFont.leading)
 
         // 手动 ⌥Tab 请求中时显示极轻的「…」脉冲提示
         if isLoadingGhostText && ghostText.isEmpty {
             let loadingAttrs: [NSAttributedString.Key: Any] = [
-                .font: baseFont,
+                .font: activeFont,
                 .foregroundColor: NSColor.tertiaryLabelColor.withAlphaComponent(0.65)
             ]
             (" …" as NSString).draw(at: NSPoint(x: caretPos.x, y: caretPos.y), withAttributes: loadingAttrs)
@@ -1120,7 +1176,7 @@ final class HarnessTextView: NSTextView {
         guard !ghostText.isEmpty else { return }
 
         let ghostAttrs: [NSAttributedString.Key: Any] = [
-            .font: baseFont,
+            .font: activeFont,
             .foregroundColor: NSColor.placeholderTextColor.withAlphaComponent(0.75)
         ]
 
@@ -1136,12 +1192,12 @@ final class HarnessTextView: NSTextView {
                 label: "Tab",
                 atX: caretPos.x + singleLineSize.width + 6,
                 lineTopY: caretPos.y,
-                lineHeight: caretPos.lineHeight
+                lineHeight: naturalFontHeight
             )
             return
         }
 
-        // 2) 长句/多行且光标下方无正文（文档末尾）-> 纯行内流式续写，绝不弹卡片
+        // 2) 长句/多行且光标下方无正文（文档末尾）-> 纯行内流式续写，与正文 0px 基线齐平
         let nsAll = string as NSString
         let curLine = nsAll.lineRange(for: NSRange(location: min(sel.location, nsAll.length), length: 0))
         let afterLineStart = NSMaxRange(curLine)
@@ -1153,16 +1209,27 @@ final class HarnessTextView: NSTextView {
             let flowWidth = max(120, paperRight - leftX)
             let flowPara = NSMutableParagraphStyle()
             flowPara.firstLineHeadIndent = max(0, caretPos.x - leftX)
-            flowPara.minimumLineHeight = caretPos.lineHeight
-            flowPara.maximumLineHeight = caretPos.lineHeight
+            flowPara.lineSpacing = (typingAttributes[.paragraphStyle] as? NSParagraphStyle)?.lineSpacing ?? 4.5
             flowPara.lineBreakMode = .byWordWrapping
             var flowAttrs = ghostAttrs
             flowAttrs[.paragraphStyle] = flowPara
             let flowText = ghostText.trimmingCharacters(in: CharacterSet.newlines) as NSString
-            flowText.draw(
-                with: NSRect(x: leftX, y: caretPos.y, width: flowWidth, height: 400),
+            let drawRect = NSRect(x: leftX, y: caretPos.y, width: flowWidth, height: 400)
+            let usedRect = flowText.boundingRect(
+                with: drawRect.size,
                 options: [.usesLineFragmentOrigin],
                 attributes: flowAttrs
+            )
+            flowText.draw(
+                with: drawRect,
+                options: [.usesLineFragmentOrigin],
+                attributes: flowAttrs
+            )
+            drawGhostTabPill(
+                label: "Tab 接受 · ⌘→ 逐句",
+                atX: leftX,
+                lineTopY: caretPos.y + ceil(usedRect.height) + 6,
+                lineHeight: 16
             )
             return
         }
@@ -1438,15 +1505,36 @@ final class HarnessTextView: NSTextView {
             }
         }
 
-        // 3. 智能列表 / 待办 / 引用续行（避让中文输入法组词态）
+        // 2.5 W2 高频行编辑快捷键：⌥↑ / ⌥↓ 上下移动当前行，⌘⇧D 向下复制当前行
+        if isEditable && !hasMarkedText() {
+            if flags == .option && (event.keyCode == 126 || event.keyCode == 125) {
+                if moveCurrentLine(up: event.keyCode == 126) {
+                    return
+                }
+            }
+            if flags == [.command, .shift],
+               event.charactersIgnoringModifiers?.lowercased() == "d" {
+                if duplicateCurrentLine() {
+                    return
+                }
+            }
+        }
+
+        // 3. 智能列表 / 待办 / 引用 / 表格续行（避让中文输入法组词态）
         if isEditable && !hasMarkedText() && flags.isEmpty && (event.keyCode == 36 || event.keyCode == 76) {
             if handleSmartReturn() {
                 return
             }
         }
 
-        // 4. Tab / ⇧Tab 列表缩进与反缩进
+        // 4. Tab / ⇧Tab：优先表格单元格跳转，其次列表缩进与反缩进
         if isEditable && !hasMarkedText() && event.keyCode == 48 {
+            if flags.isEmpty && handleTableTabNavigation(backward: false) {
+                return
+            }
+            if flags == .shift && handleTableTabNavigation(backward: true) {
+                return
+            }
             if flags.isEmpty && handleListIndent(outdent: false) {
                 return
             }
@@ -1455,22 +1543,33 @@ final class HarnessTextView: NSTextView {
             }
         }
 
-        // 5. 选中文字时的智能配对包裹
-        if isEditable && !hasMarkedText() && selectedRange().length > 0,
+        // 4.5 成对符号空对 Backspace 同步删除
+        if isEditable && !hasMarkedText() && flags.isEmpty && event.keyCode == 51 && selectedRange().length == 0 {
+            if handleEmptyPairBackspace() {
+                return
+            }
+        }
+
+        // 5. 选中文字时的智能配对包裹 & 无选中时的成对符号自动闭合
+        if isEditable && !hasMarkedText(),
            !flags.contains(.command), !flags.contains(.control), !flags.contains(.option),
            let chars = event.characters, chars.count == 1 {
-            let pairs: [String: (String, String)] = [
-                "*": ("*", "*"),
-                "`": ("`", "`"),
-                "~": ("~~", "~~"),
-                "=": ("==", "=="),
-                "(": ("(", ")"),
-                "[": ("[", "]"),
-                "\"": ("\"", "\""),
-                "“": ("“", "”")
-            ]
-            if let (open, close) = pairs[chars] {
-                wrapSelection(open: open, close: close)
+            if selectedRange().length > 0 {
+                let pairs: [String: (String, String)] = [
+                    "*": ("*", "*"),
+                    "`": ("`", "`"),
+                    "~": ("~~", "~~"),
+                    "=": ("==", "=="),
+                    "(": ("(", ")"),
+                    "[": ("[", "]"),
+                    "\"": ("\"", "\""),
+                    "“": ("“", "”")
+                ]
+                if let (open, close) = pairs[chars] {
+                    wrapSelection(open: open, close: close)
+                    return
+                }
+            } else if handleAutoClosePair(chars) {
                 return
             }
         }
@@ -1542,7 +1641,170 @@ final class HarnessTextView: NSTextView {
             return true
         }
 
+        // W3: Markdown 表格行末尾回车自动续增同列数新行，并将光标放入首格
+        let trimmedTable = lineNoNewline.trimmingCharacters(in: .whitespaces)
+        if trimmedTable.hasPrefix("|"), trimmedTable.hasSuffix("|"),
+           offsetInLine >= lineNS.length {
+            let pipeCount = trimmedTable.filter { $0 == "|" }.count
+            let colCount = max(1, pipeCount - 1)
+            let emptyRow = "\n|" + String(repeating: "  |", count: colCount)
+            replaceTextWithUndo(in: sel, with: emptyRow)
+            setSelectedRange(NSRange(location: sel.location + 3, length: 0))
+            return true
+        }
+
         return false
+    }
+
+    // MARK: - W2 & W3：行移动、复制行、成对符号闭合与表格 Tab 跳格
+
+    private func moveCurrentLine(up: Bool) -> Bool {
+        let ns = string as NSString
+        guard ns.length > 0 else { return false }
+        let sel = selectedRange()
+        guard sel.length == 0, sel.location <= ns.length else { return false }
+
+        let curRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let offsetInLine = sel.location - curRange.location
+
+        if up {
+            guard curRange.location > 0 else { return false }
+            let prevRange = ns.lineRange(for: NSRange(location: curRange.location - 1, length: 0))
+            let curLine = ns.substring(with: curRange)
+            let prevLine = ns.substring(with: prevRange)
+            let combined = NSRange(location: prevRange.location, length: prevRange.length + curRange.length)
+            let curClean = curLine.trimmingCharacters(in: .newlines)
+            let prevClean = prevLine.trimmingCharacters(in: .newlines)
+            let trailingNL = curLine.hasSuffix("\n") ? "\n" : ""
+            let swapped = "\(curClean)\n\(prevClean)\(trailingNL)"
+            replaceTextWithUndo(in: combined, with: swapped)
+            let newLoc = prevRange.location + min(offsetInLine, (curClean as NSString).length)
+            setSelectedRange(NSRange(location: newLoc, length: 0))
+            return true
+        } else {
+            let nextStart = NSMaxRange(curRange)
+            guard nextStart < ns.length else { return false }
+            let nextRange = ns.lineRange(for: NSRange(location: nextStart, length: 0))
+            let curLine = ns.substring(with: curRange)
+            let nextLine = ns.substring(with: nextRange)
+            let combined = NSRange(location: curRange.location, length: curRange.length + nextRange.length)
+            let curClean = curLine.trimmingCharacters(in: .newlines)
+            let nextClean = nextLine.trimmingCharacters(in: .newlines)
+            let trailingNL = nextLine.hasSuffix("\n") ? "\n" : ""
+            let swapped = "\(nextClean)\n\(curClean)\(trailingNL)"
+            replaceTextWithUndo(in: combined, with: swapped)
+            let newLoc = curRange.location + (nextClean as NSString).length + 1 + min(offsetInLine, (curClean as NSString).length)
+            setSelectedRange(NSRange(location: newLoc, length: 0))
+            return true
+        }
+    }
+
+    private func duplicateCurrentLine() -> Bool {
+        let ns = string as NSString
+        let sel = selectedRange()
+        guard sel.location <= ns.length else { return false }
+        let curRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let curLine = ns.substring(with: curRange)
+        let curClean = curLine.trimmingCharacters(in: .newlines)
+        let offsetInLine = sel.location - curRange.location
+        let insertLoc = curRange.location + (curClean as NSString).length
+        replaceTextWithUndo(in: NSRange(location: insertLoc, length: 0), with: "\n\(curClean)")
+        let newLoc = insertLoc + 1 + min(offsetInLine, (curClean as NSString).length)
+        setSelectedRange(NSRange(location: newLoc, length: 0))
+        return true
+    }
+
+    private func handleAutoClosePair(_ char: String) -> Bool {
+        let autoPairs: [String: String] = [
+            "(": ")",
+            "[": "]",
+            "\"": "\"",
+            "`": "`",
+            "「": "」"
+        ]
+        guard let closing = autoPairs[char] else { return false }
+        let sel = selectedRange()
+        let ns = string as NSString
+        guard sel.length == 0, sel.location <= ns.length else { return false }
+
+        if sel.location < ns.length {
+            let nextRange = ns.rangeOfComposedCharacterSequence(at: sel.location)
+            let nextStr = ns.substring(with: nextRange)
+            if let scalar = nextStr.unicodeScalars.first,
+               InlineCompletionEngine.isWordContinuationScalar(scalar) {
+                return false
+            }
+        }
+        replaceTextWithUndo(in: sel, with: "\(char)\(closing)")
+        setSelectedRange(NSRange(location: sel.location + (char as NSString).length, length: 0))
+        return true
+    }
+
+    private func handleEmptyPairBackspace() -> Bool {
+        let sel = selectedRange()
+        let ns = string as NSString
+        guard sel.length == 0, sel.location > 0, sel.location < ns.length else { return false }
+        let pairStr = ns.substring(with: NSRange(location: sel.location - 1, length: 2))
+        let emptyPairs: Set<String> = ["()", "[]", "\"\"", "``", "「」"]
+        guard emptyPairs.contains(pairStr) else { return false }
+        replaceTextWithUndo(in: NSRange(location: sel.location - 1, length: 2), with: "")
+        setSelectedRange(NSRange(location: sel.location - 1, length: 0))
+        return true
+    }
+
+    private func handleTableTabNavigation(backward: Bool) -> Bool {
+        let ns = string as NSString
+        let sel = selectedRange()
+        guard sel.location <= ns.length else { return false }
+        let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let rawLine = ns.substring(with: lineRange)
+        let lineNoNL = rawLine.trimmingCharacters(in: .newlines)
+        let trimmed = lineNoNL.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("|") else { return false }
+
+        let lineNS = lineNoNL as NSString
+        var pipeOffsets: [Int] = []
+        for i in 0..<lineNS.length where lineNS.character(at: i) == 0x7C {
+            pipeOffsets.append(lineRange.location + i)
+        }
+        guard pipeOffsets.count >= 2 else { return false }
+
+        var cells: [NSRange] = []
+        for i in 0..<(pipeOffsets.count - 1) {
+            let start = pipeOffsets[i] + 1
+            let end = pipeOffsets[i + 1]
+            guard end >= start else { continue }
+            var cStart = start
+            var cEnd = end
+            while cStart < cEnd && ns.character(at: cStart) == 0x20 { cStart += 1 }
+            while cEnd > cStart && ns.character(at: cEnd - 1) == 0x20 { cEnd -= 1 }
+            if cStart == cEnd {
+                let mid = min(start + 1, end)
+                cells.append(NSRange(location: mid, length: 0))
+            } else {
+                cells.append(NSRange(location: cStart, length: cEnd - cStart))
+            }
+        }
+        guard !cells.isEmpty else { return false }
+
+        let caret = sel.location
+        let currentIdx = cells.lastIndex(where: { caret >= $0.location }) ?? 0
+        let targetIdx = backward
+            ? max(0, currentIdx - 1)
+            : min(cells.count - 1, currentIdx + 1)
+
+        if targetIdx == currentIdx && !backward {
+            let nextStart = NSMaxRange(lineRange)
+            if nextStart < ns.length {
+                let nextLineRange = ns.lineRange(for: NSRange(location: nextStart, length: 0))
+                if ns.substring(with: nextLineRange).trimmingCharacters(in: .whitespaces).hasPrefix("|") {
+                    setSelectedRange(NSRange(location: nextLineRange.location, length: 0))
+                    return handleTableTabNavigation(backward: false)
+                }
+            }
+        }
+        setSelectedRange(cells[targetIdx])
+        return true
     }
 
     private func handleListIndent(outdent: Bool) -> Bool {
@@ -1798,6 +2060,28 @@ final class HarnessTextView: NSTextView {
             replaceTextWithUndo(in: sel, with: linked)
             setSelectedRange(NSRange(location: sel.location + (linked as NSString).length, length: 0))
             return
+        }
+        // 粘贴网页富文本 HTML 时自动清洗为干净 Markdown（保留 ⌥⇧⌘V 纯文本粘贴逃生口）
+        if isEditable,
+           let html = NSPasteboard.general.string(forType: .html),
+           !html.isEmpty {
+            let lower = html.lowercased()
+            let hasRichStructure = lower.contains("<a ") || lower.contains("<strong") || lower.contains("<b ")
+                || lower.contains("<b>") || lower.contains("<h1") || lower.contains("<h2")
+                || lower.contains("<h3") || lower.contains("<li") || lower.contains("<blockquote")
+                || lower.contains("<pre")
+            let plain = NSPasteboard.general.string(forType: .string) ?? ""
+            // 若原纯文本本身已是 Markdown（例如从编辑器/IDE复制的源码），不二次转换
+            let looksLikeMarkdown = plain.contains("```") || plain.contains("## ") || plain.contains("](")
+            if hasRichStructure && !looksLikeMarkdown {
+                let converted = MarkdownInlinePatcher.htmlToMarkdown(html)
+                if !converted.isEmpty {
+                    let sel = selectedRange()
+                    replaceTextWithUndo(in: sel, with: converted)
+                    setSelectedRange(NSRange(location: sel.location + (converted as NSString).length, length: 0))
+                    return
+                }
+            }
         }
         super.paste(sender)
     }

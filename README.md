@@ -31,7 +31,7 @@
 
 ## 快速构建与测试
 
-- **运行核心单元测试**（当前基准：17/17 通过）：
+- **运行核心单元测试**（当前基准：18/18 通过）：
   ```bash
   swift test --package-path Packages/HarnessCore
   ```
@@ -45,5 +45,5 @@
     build
   ```
 - **代码规模（可验证基准）**：
-  - `Packages/HarnessCore`：24 个 Swift 源码文件（Engine / LLM / Models / Storage）+ `HarnessCoreTests`
-  - `HarnessNotesApp`：19 个 Swift 源码文件（AppKit 编辑器与浮窗 / SwiftUI 视图 / `AppState`）
+  - `Packages/HarnessCore`：25 个核心源码文件（Engine / LLM / MCP / Models / Storage）+ `HarnessMCPServer` stdio 可执行入口 + `HarnessCoreTests`
+  - `HarnessNotesApp`：19 个 Swift 源码文件（AppKit 编辑器与浮窗 / SwiftUI 视图 / App Intents / `AppState`）

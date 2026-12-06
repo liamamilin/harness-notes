@@ -190,62 +190,85 @@ struct RootShellView: View {
         HStack(spacing: 6) {
             Spacer().frame(width: 74)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(appState.tabs) { tab in
-                        BrowserTabItem(
-                            tab: tab,
-                            isActive: tab.id == appState.activeTabID,
-                            isAgentHighlighted: tab.id == appState.agentHighlightedTabID,
-                            pendingDiffCount: pendingBadgeCount(for: tab),
-                            canClose: appState.tabs.count > 1,
-                            onSelect: { appState.selectTab(tab.id) },
-                            onClose: { appState.closeTab(tab.id) }
-                        )
-                        .contextMenu {
-                            Button("新建写作标签 (⌘T)") {
-                                appState.openNewStreamTab()
-                            }
-                            if case .anchor(let anchorID) = tab.kind {
-                                Button("收藏到书签分组 (⌘D)") {
-                                    appState.selectTab(tab.id)
-                                    appState.triggerBookmarkPopover()
+            ScrollViewReader { tabProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(appState.tabs) { tab in
+                            BrowserTabItem(
+                                tab: tab,
+                                isActive: tab.id == appState.activeTabID,
+                                isAgentHighlighted: tab.id == appState.agentHighlightedTabID,
+                                pendingDiffCount: pendingBadgeCount(for: tab),
+                                canClose: appState.tabs.count > 1,
+                                onSelect: { appState.selectTab(tab.id) },
+                                onClose: { appState.closeTab(tab.id) }
+                            )
+                            .id(tab.id)
+                            .contextMenu {
+                                Button("新建写作标签 (⌘T)") {
+                                    appState.openNewStreamTab()
                                 }
-                                Button("重命名笔记…") {
-                                    beginRenameAnchor(anchorID: anchorID)
+                                if appState.canReopenClosedTab {
+                                    Button("重新打开关闭的标签页 (⌘⇧T)") {
+                                        appState.reopenLastClosedTab()
+                                    }
                                 }
-                                Button("在 Finder 中显示") {
-                                    appState.revealAnchorInFinder(anchorID)
+                                if case .anchor(let anchorID) = tab.kind {
+                                    Button("收藏到书签分组 (⌘D)") {
+                                        appState.selectTab(tab.id)
+                                        appState.triggerBookmarkPopover()
+                                    }
+                                    Button("重命名笔记…") {
+                                        beginRenameAnchor(anchorID: anchorID)
+                                    }
+                                    Button("在 Finder 中显示") {
+                                        appState.revealAnchorInFinder(anchorID)
+                                    }
+                                } else if case .dynamicView = tab.kind {
+                                    Button("收藏到书签分组 (⌘D)") {
+                                        appState.selectTab(tab.id)
+                                        appState.triggerBookmarkPopover()
+                                    }
+                                } else if case .externalFile(let path) = tab.kind {
+                                    Button("在 Finder 中显示") {
+                                        appState.revealExternalFileInFinder(path: path)
+                                    }
+                                    Button("从磁盘重新加载") {
+                                        appState.reloadExternalFile(path: path)
+                                    }
                                 }
-                            } else if case .dynamicView = tab.kind {
-                                Button("收藏到书签分组 (⌘D)") {
-                                    appState.selectTab(tab.id)
-                                    appState.triggerBookmarkPopover()
-                                }
-                            }
-                            if appState.tabs.count > 1 {
-                                Divider()
-                                Button("关闭标签页 (⌘W)") {
-                                    appState.closeTab(tab.id)
+                                if appState.tabs.count > 1 {
+                                    Divider()
+                                    Button("关闭其他标签页") {
+                                        appState.closeOtherTabs(keeping: tab.id)
+                                    }
+                                    Button("关闭标签页 (⌘W)") {
+                                        appState.closeTab(tab.id)
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    Button {
-                        appState.openNewStreamTab()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
+                        Button {
+                            appState.openNewStreamTab()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("新建纯净写作页 (⌘T)")
+                        .padding(.leading, 2)
                     }
-                    .buttonStyle(.plain)
-                    .help("新建纯净写作页 (⌘T)")
-                    .padding(.leading, 2)
+                    .padding(.top, 5)
                 }
-                .padding(.top, 5)
+                .onChange(of: appState.activeTabID) { _, newID in
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        tabProxy.scrollTo(newID, anchor: .center)
+                    }
+                }
             }
 
             Spacer(minLength: 10)
@@ -505,6 +528,9 @@ struct RootShellView: View {
                     }
                 }
                 Divider()
+                Button("原位打开本地 Markdown 文件… (⌘O)") {
+                    appState.openExternalMarkdownFileWithPanel()
+                }
                 Menu("导入 Markdown…") {
                     Button("导入为随记（文件或文件夹）…") {
                         appState.importMarkdownWithPanel(mode: .asRawEntries)
@@ -590,14 +616,19 @@ struct RootShellView: View {
             RawArchiveView(appState: appState)
         case .dynamicView(let id):
             DynamicViewCanvas(appState: appState, viewID: id)
+                .id(id)
         case .anchor(let id):
             AnchorReviewView(appState: appState, anchorID: id)
+                .id(id)
         case .policy:
             PolicyConstitutionView(appState: appState)
         case .bookmarksManager:
             BookmarksManagerView(appState: appState)
         case .gardeningHub:
             GardeningHubView(appState: appState)
+        case .externalFile(let path):
+            ExternalFileEditorView(appState: appState, filePath: path)
+                .id(path)
         }
     }
 
@@ -1147,6 +1178,315 @@ private struct BookmarkEntryButton: View {
             return onDropPayload(payload)
         } isTargeted: { targeted in
             isDropTargeted = targeted
+        }
+    }
+}
+
+// MARK: - 外部本地 Markdown 文件原位编辑器（直接读写原路径，绝不拷贝进 Vault）
+
+private struct ExternalFileEditorView: View {
+    @Bindable var appState: AppState
+    let filePath: String
+
+    private enum ViewMode: String, CaseIterable {
+        case edit = "编辑"
+        case split = "分屏"
+        case read = "阅读"
+    }
+
+    @State private var draftContent: String = ""
+    @State private var saveState: SaveState = .saved
+    @State private var autoSaveTask: Task<Void, Never>?
+    @State private var selectedCharCount: Int = 0
+    @State private var showAppearancePopover: Bool = false
+    @State private var viewMode: ViewMode = .edit
+
+    private enum SaveState {
+        case saved, dirty, saving
+    }
+
+    private var fileURL: URL { URL(fileURLWithPath: filePath) }
+    private var fileName: String { fileURL.lastPathComponent }
+    private var diskContent: String { appState.externalFileContents[filePath] ?? "" }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 极细顶部控制条：明确标示外部原位文件，避免与 Vault 混淆
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.accentColor)
+                    Text("外部文件（原位编辑）")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text("·").foregroundStyle(.quaternary)
+                    Text(filePath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer()
+
+                Button {
+                    appState.updateEditorPrefs { $0.showOutline.toggle() }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "list.bullet.indent")
+                            .font(.system(size: 11))
+                        Text("大纲")
+                            .font(.system(size: 11.5))
+                    }
+                    .foregroundStyle(appState.editorPrefs.showOutline ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showAppearancePopover.toggle()
+                } label: {
+                    Text("Aa")
+                        .font(.system(size: 11.5, weight: .medium, design: .serif))
+                        .foregroundStyle(showAppearancePopover ? .primary : .secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showAppearancePopover, arrowEdge: .bottom) {
+                    WritingAppearancePopover(appState: appState)
+                }
+
+                Button("重新加载") {
+                    appState.reloadExternalFile(path: filePath)
+                    draftContent = appState.externalFileContents[filePath] ?? ""
+                    saveState = .saved
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+                Button("在 Finder 中显示") {
+                    appState.revealExternalFileInFinder(path: filePath)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+                Button("收入笔记") {
+                    let title = fileURL.deletingPathExtension().lastPathComponent
+                    let content = draftContent
+                    Task {
+                        await appState.createNewAnchorDocument(title: title, content: content)
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .help("另存一份副本到 HarnessVault 作为受保护笔记")
+
+                HStack(spacing: 2) {
+                    ForEach(ViewMode.allCases, id: \.self) { m in
+                        Button {
+                            if viewMode != .read && m == .read && draftContent != diskContent {
+                                saveNow(isAutoSave: true)
+                            }
+                            viewMode = m
+                        } label: {
+                            Text(m.rawValue)
+                                .font(.system(size: 11, weight: viewMode == m ? .semibold : .regular))
+                                .foregroundStyle(viewMode == m ? .primary : .secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(viewMode == m ? Color.primary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(saveState == .saved ? "已原位保存" : (saveState == .dirty ? "编辑中…" : "保存中…"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(saveState == .saved ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.secondary))
+
+                    Button("保存 ⌘S") {
+                        saveNow(isAutoSave: false)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(saveState == .dirty ? .primary : .secondary)
+                    .keyboardShortcut("s", modifiers: .command)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 8)
+            .background(HarnessTheme.paperBackground)
+
+            Rectangle().fill(HarnessTheme.hairline).frame(height: 1)
+
+            switch viewMode {
+            case .read:
+                previewPane
+            case .split:
+                HSplitView {
+                    editorPane
+                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                    previewPane
+                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            case .edit:
+                editorPane
+            }
+        }
+        .background(HarnessTheme.paperBackground)
+        .onAppear {
+            draftContent = diskContent
+            saveState = .saved
+        }
+        .onDisappear {
+            autoSaveTask?.cancel()
+            if draftContent != diskContent {
+                appState.saveExternalFile(path: filePath, content: draftContent, isAutoSave: true)
+            }
+        }
+        .onChange(of: draftContent) { _, newValue in
+            guard newValue != diskContent else {
+                saveState = .saved
+                return
+            }
+            saveState = .dirty
+            autoSaveTask?.cancel()
+            autoSaveTask = Task {
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
+                saveNow(isAutoSave: true)
+            }
+        }
+        .onChange(of: diskContent) { _, newValue in
+            if saveState != .dirty && draftContent != newValue {
+                draftContent = newValue
+                saveState = .saved
+            }
+        }
+    }
+
+    private var previewPane: some View {
+        ScrollView {
+            RenderedMarkdownBlocks(
+                markdown: draftContent,
+                resolveAssetURL: { rel in
+                    let candidate = fileURL.deletingLastPathComponent().appendingPathComponent(rel)
+                    return FileManager.default.fileExists(atPath: candidate.path)
+                        ? candidate
+                        : appState.resolveAssetURL(for: rel)
+                },
+                onToggleTaskLine: { lineIdx in
+                    toggleTaskCheckbox(atLine: lineIdx)
+                },
+                onCopyCode: { code in
+                    appState.copyMarkdownToPasteboard(code)
+                },
+                onMarkdownChange: { updated in
+                    draftContent = updated
+                }
+            )
+            .padding(.horizontal, viewMode == .split ? 28 : 48)
+            .padding(.vertical, 28)
+            .frame(maxWidth: 880, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .background(HarnessTheme.paperBackground)
+    }
+
+    private var editorPane: some View {
+        ZStack(alignment: .bottomTrailing) {
+            MarkdownEditorView(
+                text: $draftContent,
+                placeholder: "编辑外部 Markdown 文件（⌘S 写回原路径）…",
+                isEditable: true,
+                autoFocus: true,
+                preferences: appState.editorPrefs,
+                completionSettings: appState.completionSettings,
+                topVerticalInset: 28,
+                wikiLinkSuggestions: appState.wikiLinkSuggestions,
+                tagSuggestions: appState.knownVaultTags,
+                resolveAssetURL: { rel in
+                    let base = fileURL.deletingLastPathComponent()
+                    let candidate = base.appendingPathComponent(rel)
+                    return FileManager.default.fileExists(atPath: candidate.path)
+                        ? candidate
+                        : appState.resolveAssetURL(for: rel)
+                },
+                onCommandEnter: {
+                    saveNow(isAutoSave: false)
+                },
+                onSelectionAIAction: { snippet, action in
+                    Task {
+                        await appState.handleSelectionAIAction(
+                            selectedText: snippet,
+                            action: action,
+                            anchorID: nil
+                        )
+                    }
+                },
+                onSelectionStatsChange: { count in
+                    selectedCharCount = count
+                },
+                onOpenWikiLink: { title in
+                    appState.openWikiLink(title: title)
+                },
+                onCloseOutline: {
+                    appState.updateEditorPrefs { $0.showOutline = false }
+                },
+                onRequestInlineCompletion: { prefix, suffix, manual, onPartial in
+                    await appState.requestInlineCompletion(
+                        prefix: prefix,
+                        suffix: suffix,
+                        documentTitle: fileName,
+                        manualTrigger: manual,
+                        onPartial: onPartial
+                    )
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(HarnessTheme.paperBackground)
+
+            let totalChars = draftContent.trimmingCharacters(in: .whitespacesAndNewlines).count
+            HStack(spacing: 8) {
+                if selectedCharCount > 0 {
+                    Text("已选 \(selectedCharCount) 字 ·")
+                        .foregroundStyle(.secondary)
+                }
+                Text("\(totalChars) 字")
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .padding(.trailing, appState.editorPrefs.showOutline ? 206 : 0)
+        }
+    }
+
+    private func toggleTaskCheckbox(atLine index: Int) {
+        var lines = draftContent.components(separatedBy: "\n")
+        guard lines.indices.contains(index) else { return }
+        if let r = lines[index].range(of: "[ ]") {
+            lines[index].replaceSubrange(r, with: "[x]")
+        } else if let r = lines[index].range(of: "[x]") ?? lines[index].range(of: "[X]") {
+            lines[index].replaceSubrange(r, with: "[ ]")
+        } else {
+            return
+        }
+        draftContent = lines.joined(separator: "\n")
+    }
+
+    private func saveNow(isAutoSave: Bool) {
+        autoSaveTask?.cancel()
+        let contentToSave = draftContent
+        saveState = .saving
+        appState.saveExternalFile(path: filePath, content: contentToSave, isAutoSave: isAutoSave)
+        if draftContent == contentToSave {
+            saveState = .saved
         }
     }
 }

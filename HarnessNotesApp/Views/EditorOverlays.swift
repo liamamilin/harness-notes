@@ -902,3 +902,125 @@ struct ImageLightboxSheet: View {
         .background(HarnessTheme.paperBackground)
     }
 }
+
+// MARK: - 写作时零 Token 历史相关记录轻提示胶囊（Ambient Related Past Notes）
+
+struct AmbientRelatedNotesPill: View {
+    let appState: AppState
+    let onInsertSnippet: (String) -> Void
+
+    @State private var showPopover: Bool = false
+
+    var body: some View {
+        if !appState.ambientRelatedNotes.isEmpty {
+            Button {
+                showPopover.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "lightbulb.min")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange.opacity(0.85))
+                    Text("\(appState.ambientRelatedNotes.count) 条相关旧记录")
+                        .font(.system(size: 11))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(Color.orange.opacity(0.08), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("本地向量实时召回（零 Token 消耗），点击查看相关历史随记与笔记")
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            .popover(isPresented: $showPopover, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("相关历史记录", systemImage: "lightbulb.min")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Spacer()
+                        Text("本地召回 · 0 Token")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    Divider()
+
+                    ForEach(appState.ambientRelatedNotes) { item in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Image(systemName: isAnchor(item) ? "lock.doc" : "tray")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                Text(item.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(item.matchBadge)
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
+
+                            Text(item.snippet)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+
+                            HStack(spacing: 10) {
+                                Button("打开") {
+                                    showPopover = false
+                                    switch item.kind {
+                                    case .anchor(let doc):
+                                        appState.openAnchorTab(doc)
+                                    case .rawEntry:
+                                        appState.openRawArchiveTab()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+
+                                Button("插入引用") {
+                                    showPopover = false
+                                    switch item.kind {
+                                    case .anchor(let doc):
+                                        onInsertSnippet("[[\(doc.title)]]")
+                                    case .rawEntry:
+                                        onInsertSnippet("\n> \(item.snippet)\n")
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+
+                                Button("拉入 AI") {
+                                    showPopover = false
+                                    switch item.kind {
+                                    case .anchor(let doc):
+                                        appState.addMention(.anchor(id: doc.id, title: doc.title))
+                                    case .rawEntry(let entry):
+                                        appState.addMention(.rawEntry(id: entry.id, title: item.title))
+                                    }
+                                    appState.showAISidePanel = true
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(9)
+                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                .padding(14)
+                .frame(width: 340)
+            }
+        }
+    }
+
+    private func isAnchor(_ item: AmbientRelatedNote) -> Bool {
+        if case .anchor = item.kind { return true }
+        return false
+    }
+}

@@ -6,12 +6,28 @@ struct RawArchiveView: View {
     @Bindable var appState: AppState
 
     @State private var selectedEntry: RawEntry?
+    @State private var localFilter: String = ""
 
     private var displayedRows: [(entry: RawEntry, matchKind: SearchMatchKind?)] {
-        if appState.isSearching {
-            return appState.searchHits.map { ($0.entry, $0.matchKind) }
+        let base: [(entry: RawEntry, matchKind: SearchMatchKind?)] = appState.isSearching
+            ? appState.searchHits.map { ($0.entry, $0.matchKind) }
+            : appState.entries.map { ($0, nil) }
+        let q = localFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.entry.content.localizedCaseInsensitiveContains(q)
+                || $0.entry.source.displayName.localizedCaseInsensitiveContains(q)
         }
-        return appState.entries.map { ($0, nil) }
+    }
+
+    private var linkedAnchorByRawID: [UUID: AnchorDocument] {
+        var map: [UUID: AnchorDocument] = [:]
+        for doc in appState.anchors {
+            if let rawID = doc.sourceRawEntryID {
+                map[rawID] = doc
+            }
+        }
+        return map
     }
 
     var body: some View {
@@ -24,6 +40,29 @@ struct RawArchiveView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                     Spacer()
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                        TextField("筛选随记…", text: $localFilter)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                            .frame(width: 140)
+                        if !localFilter.isEmpty {
+                            Button {
+                                localFilter = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.05), in: Capsule())
+
                     if appState.isSearching {
                         Button("清除筛选") {
                             Task { await appState.performSearch("") }
@@ -46,9 +85,10 @@ struct RawArchiveView: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, 24)
                 } else {
+                    let anchorMap = linkedAnchorByRawID
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(displayedRows, id: \.entry.id) { row in
-                            let linked = appState.linkedAnchor(forRawEntry: row.entry)
+                            let linked = anchorMap[row.entry.id] ?? appState.linkedAnchor(forRawEntry: row.entry)
                             ArchiveRow(
                                 entry: row.entry,
                                 matchKind: row.matchKind,

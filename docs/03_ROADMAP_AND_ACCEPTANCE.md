@@ -1,6 +1,6 @@
 # 03. 分阶段研发路线图、缺陷清零台账与验收标准
 
-> **可验证基准日期**：2026-12-05（`HarnessCore` 单测 **17/17 全部通过**，`HarnessNotes.app` Debug 构建 **BUILD SUCCEEDED**）。
+> **可验证基准日期**：2026-12-05（`HarnessCore` 单测 **18/18 全部通过**，`HarnessNotes.app` 与 `harness-mcp` Debug 构建 **BUILD SUCCEEDED**）。
 
 ---
 
@@ -12,7 +12,7 @@
 - **Milestone 4（行内修改建议精修、版本历史、热监听、Mermaid 与导入导出）**：✅ 已完成
 - **Milestone 4.5（深度写作体验 Phase A/B + OpenCode Go + 15 工具 Harness Agent + 问问 Gemini 侧边栏 + 行内幽灵字补全）**：✅ 已完成
 - **术语收束与文档治理**：✅ 已完成（[04_TERMINOLOGY_GUIDE.md](./04_TERMINOLOGY_GUIDE.md)、[README.md](../README.md)、旧 v1 蓝图已归档至 [docs/archive/ARCHIVE_INDEX.md](./archive/ARCHIVE_INDEX.md)）
-- **下一阶段**：**Milestone 5**（本地 MCP Server、外部捕捉入口、写作时相关历史随记轻提示）
+- **Milestone 5（本地 MCP Server、零 Token 相关旧记录轻提示、补全实测仪与隐式偏好演化、Apple Shortcuts 外部捕捉）**：✅ 核心已完成（剩余可选：语音速记转写 / MLX Swift）
 
 ### 已清零的历史缺陷台账
 
@@ -69,9 +69,9 @@
 
 ---
 
-### Milestone 5：开放生态、轻记忆提示与多形态认知入口（下一阶段）
-- [ ] **本地 MCP Server**：将 HarnessNotes 的语义检索、溯源读取、写入随记与向受保护笔记提交修改建议暴露为本地 MCP 工具，让 Antigravity / Claude Code / Codex 等外部 Coding Agent 安全读写你的个人知识库。
-- [ ] **写作时「历史相关随记」轻提示**：写作过程中后台基于本地向量库极克制提示曾写过的相关旧随记，点击展开不打断心流。
-- [ ] **隐式偏好演化**：根据用户连续拒绝某类修改建议或高频调整视图的习惯，后台主动建议沉淀新 AI 偏好。
-- [ ] **外部捕捉拓展**：网页剪藏 / 剪贴板增强 / Apple Shortcuts / 本地语音速记转写（Apple Speech / Whisper.cpp）。
-- [ ] **MLX Swift 纯本地端侧推理**（低优先级，按需开启）。
+### Milestone 5：开放生态、轻记忆提示与多形态认知入口 ✅（核心已落地）
+- [x] **本地 MCP Server（`harness-mcp`）**：[MCPServerEngine.swift](../Packages/HarnessCore/Sources/HarnessCore/MCP/MCPServerEngine.swift) + [main.swift](../Packages/HarnessCore/Sources/HarnessMCPServer/main.swift)，基于 stdio JSON-RPC 2.0 暴露 6 项受控工具与 Resources，设置页支持一键复制配置 JSON。
+- [x] **写作时「历史相关随记」零 Token 轻提示**：复用本地 Accelerate SIMD + FTS5（`<2ms`、0 Token），在写作页与笔记编辑态底栏克制展示 `💡 N 条相关旧记录` 胶囊，支持点击打开、插入引用与一键拉入 AI。
+- [x] **补全实测观测仪与隐式偏好演化**：记录最近 30 次补全耗时/缓存命中率/估算 Token（设置页可横向对比）；「AI 偏好」页自动从拒绝修改建议与高频视图调整中提炼规则建议，一键采纳写入 `constitution.yaml`。
+- [x] **外部捕捉入口**：原生 `AppIntents` 注册「存入 HarnessNotes 随记」「搜索 HarnessNotes 知识库」至 Apple Shortcuts 与 Spotlight；菜单栏与 `⌥⇧⌘V` 支持一键剪贴板存随记。
+- [ ] **语音速记转写与 MLX Swift 纯本地端侧推理**（低优先级，按需开启）。

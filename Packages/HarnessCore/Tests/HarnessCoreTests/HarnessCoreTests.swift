@@ -660,13 +660,15 @@ func inlineCompletionEngineAndStylePersistence() async throws {
     #expect(reloaded.activeStyle.id == "tech_blog")
     #expect(reloaded.styles.count == 6)
 
-    // 2. 前文重叠剥离与引号/引导词清洗
+    // 2. 前文重叠剥离、引号/引导词清洗与边界多余空格清理
     let sanitized = InlineCompletionEngine.sanitizeCompletion(
         "续写：「每天坚持 15 分钟跟读效果最好，而且能快速培养语感。」",
         prefix: "语言学习的关键是每天坚持 15 分钟",
         maxChars: 40
     )
     #expect(sanitized == "跟读效果最好，而且能快速培养语感。")
+    #expect(InlineCompletionEngine.sanitizeCompletion("  and complements.", prefix: "verbs, time ", maxChars: 60) == "and complements.")
+    #expect(InlineCompletionEngine.sanitizeCompletion(" , which matters.", prefix: "verbs, time", maxChars: 60) == ", which matters.")
 
     // 3. ⌘→ 逐句接受切分
     let step1 = InlineCompletionEngine.nextClauseChunk(in: "跟读效果最好，而且能快速培养语感。")
@@ -722,7 +724,7 @@ func inlineCompletionLanguageDetectionAndEnglishPrompt() async throws {
         model: "mock"
     )
     #expect(out == ", place and so on.")
-    #expect(provider.lastSystem.contains("match the language before <CURSOR>"))
+    #expect(provider.lastSystem.contains("matching the language before <CURSOR>"))
     #expect(!provider.lastSystem.contains("规则"))
 }
 
@@ -878,4 +880,148 @@ func bookmarkStoreNestedFoldersAndDragReorder() async throws {
     #expect(afterDelete.folders.first(where: { $0.id == sentence.id })?.parentID == lang.id)
     #expect(afterDelete.entries.filter { $0.folderID == lang.id }.count == 2)
 }
+
+@Test("MCPServerEngine 完整支持 JSON-RPC 协议、知识检索、随记追加与受保护笔记安全阀提案")
+func mcpServerProtocolAndSafetyValve() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let anchorStore = try AnchorStore(layout: layout)
+    let locked = try await anchorStore.createAnchor(
+        title: "MCP 测试笔记",
+        markdown: "# MCP 测试笔记\n\n原始受保护正文。",
+        isLocked: true
+    )
+
+    let server = try MCPServerEngine(layout: layout)
+
+    func call(_ req: [String: Any]) async throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: req)
+        let respData = try #require(await server.handleJSONRPCData(data))
+        return try #require(try JSONSerialization.jsonObject(with: respData) as? [String: Any])
+    }
+
+    // 1. initialize & tools/list
+    let initResp = try await call(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [:]])
+    let initResult = try #require(initResp["result"] as? [String: Any])
+    #expect(initResult["protocolVersion"] as? String == "2024-11-05")
+
+    let listResp = try await call(["jsonrpc": "2.0", "id": 2, "method": "tools/list"])
+    let tools = try #require((listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+    #expect(tools.count == 6)
+
+    // 2. capture_raw_entry & search_knowledge
+    let capResp = try await call([
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": [
+            "name": "capture_raw_entry",
+            "arguments": ["content": "MCP 协议让外部编码代理可以安全访问本地知识库", "tags": ["MCP", "架构"]]
+        ]
+    ])
+    let capText = (((capResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    #expect(capText.contains("source: mcp"))
+
+    let searchResp = try await call([
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": [
+            "name": "search_knowledge",
+            "arguments": ["query": "MCP", "limit": 5]
+        ]
+    ])
+    let searchText = (((searchResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    #expect(searchText.contains("MCP 测试笔记"))
+    #expect(searchText.contains("安全访问本地知识库"))
+
+    // 3. propose_anchor_edit 严守安全阀：提交提案但绝不覆写锁定笔记原文
+    let propResp = try await call([
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": [
+            "name": "propose_anchor_edit",
+            "arguments": [
+                "anchor_id": locked.id.uuidString,
+                "original_quote": "原始受保护正文。",
+                "proposed_text": "经过外部 Agent 润色的建议正文。",
+                "rationale": "表达更清晰"
+            ]
+        ]
+    ])
+    let propText = (((propResp["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    #expect(propText.contains("mode: replace"))
+    #expect(try await anchorStore.readContent(of: locked) == "# MCP 测试笔记\n\n原始受保护正文。")
+    #expect(try await anchorStore.listProposals().count == 1)
+
+    // 4. resources/list & resources/read
+    let resList = try await call(["jsonrpc": "2.0", "id": 6, "method": "resources/list"])
+    let resources = try #require((resList["result"] as? [String: Any])?["resources"] as? [[String: Any]])
+    #expect(resources.contains { ($0["uri"] as? String) == "harness://policy/constitution" })
+    #expect(resources.contains { ($0["uri"] as? String) == "harness://anchors/\(locked.id.uuidString)" })
+
+    let resRead = try await call([
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "resources/read",
+        "params": ["uri": "harness://anchors/\(locked.id.uuidString)"]
+    ])
+    let contents = try #require((resRead["result"] as? [String: Any])?["contents"] as? [[String: Any]])
+    #expect((contents.first?["text"] as? String)?.contains("原始受保护正文") == true)
+}
+
+@Test("MarkdownInlinePatcher：表内多复选框切换、单元格精准编辑、行增删与格式转换")
+func markdownInlinePatcherCoreBehavior() {
+    let md = """
+    # 验收单
+
+    | 编号 | 状态 | 实际现象 |
+    | :--- | :--- | :--- |
+    | T1-01 | `[ ]通过 [ ]失败 [ ]阻塞` | |
+    | T1-02 | `[ ]通过 [x]失败` | 启动稍慢 |
+    """
+
+    // 1. 切换 T1-01 状态列第 0 个复选框（通过），绝不误伤第 1/2 个或其他行
+    let toggled1 = MarkdownInlinePatcher.toggleTableCellCheckbox(in: md, lineIndex: 4, columnIndex: 1, occurrenceIndex: 0)
+    let lines1 = toggled1.components(separatedBy: "\n")
+    #expect(lines1[4] == "| T1-01 | `[x]通过 [ ]失败 [ ]阻塞` | |")
+    #expect(lines1[5] == "| T1-02 | `[ ]通过 [x]失败` | 启动稍慢 |")
+
+    // 2. 切换 T1-01 状态列第 2 个复选框（阻塞）
+    let toggled2 = MarkdownInlinePatcher.toggleTableCellCheckbox(in: toggled1, lineIndex: 4, columnIndex: 1, occurrenceIndex: 2)
+    #expect(toggled2.components(separatedBy: "\n")[4] == "| T1-01 | `[x]通过 [ ]失败 [x]阻塞` | |")
+
+    // 3. 精准更新 T1-01 的「实际现象」单元格（含管道符与换行自动安全转义）
+    let editedCell = MarkdownInlinePatcher.updateTableCell(
+        in: toggled2,
+        lineIndex: 4,
+        columnIndex: 2,
+        newValue: "启动极快\nA | B 均正常"
+    )
+    #expect(editedCell.components(separatedBy: "\n")[4] == "| T1-01 | `[x]通过 [ ]失败 [x]阻塞` | 启动极快<br>A \\| B 均正常 |")
+
+    // 4. 表行追加与删除
+    let appended = MarkdownInlinePatcher.appendTableRow(in: editedCell, afterLineIndex: 5, columnCount: 3)
+    #expect(appended.components(separatedBy: "\n").count == 7)
+    #expect(appended.components(separatedBy: "\n")[6] == "| | | |")
+    let deleted = MarkdownInlinePatcher.deleteLine(in: appended, lineIndex: 6)
+    #expect(deleted == editedCell)
+
+    // 5. HTML 粘贴转干净 Markdown
+    let html = "<h2>标题</h2><p>包含 <strong>粗体</strong> 与 <a href=\"https://example.com\">链接</a></p><ul><li>条目一</li></ul>"
+    let convertedMD = MarkdownInlinePatcher.htmlToMarkdown(html)
+    #expect(convertedMD.contains("## 标题"))
+    #expect(convertedMD.contains("**粗体**"))
+    #expect(convertedMD.contains("[链接](https://example.com)"))
+    #expect(convertedMD.contains("- 条目一"))
+
+    // 6. Markdown 导出富文本 HTML（含表格边框与加粗）
+    let richHTML = MarkdownInlinePatcher.markdownToRichHTML(editedCell)
+    #expect(richHTML.contains("<table"))
+    #expect(richHTML.contains("T1-01"))
+    #expect(richHTML.contains("<br>"))
+}
+
 

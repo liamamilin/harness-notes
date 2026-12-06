@@ -39,8 +39,15 @@
   - 全局快捷键快速记录浮窗（`⌥⇧Space`）与菜单栏常驻入口。
   - 「随记」页点击条目可展开完整阅读卡片；支持「转为笔记」「继续写」「复制」「生成视图 →」。
   - 随记升级为受保护笔记后记录 `sourceRawEntryID`（并兼容回溯旧笔记），条目右上角自动显示实时同步标题的绿色胶囊 **`已关联笔记：xxx ↗`**，点击直达原笔记，杜绝重复创建。
-- **更多捕捉入口** `[规划中 · M5]`
-  - 网页剪藏 / 剪贴板摘录 / Apple Shortcuts / 本地语音速记转写。
+- **写作时「历史相关随记」零 Token 轻提示** `[已实现]`
+  - 写作页与受保护笔记编辑态输入停顿 900ms 后，纯本地 Accelerate SIMD + FTS5 混合检索（`<2ms`、零 LLM 调用、零 Token 消耗）静默召回 1–4 条相关历史随记与已有笔记，在底栏呈现极轻的 `💡 N 条相关旧记录` 胶囊，点击可展开预览、直达打开、插入 `[[引用]]` 或一键拉入右侧 AI 侧边栏。
+- **补全实测观测仪与隐式偏好演化** `[已实现]`
+  - 记录最近 30 次补全的实测耗时、缓存命中率与估算输入/输出 Token，在 `⌘,` →「补全」直观呈现以便横向对比模型。
+  - 在「AI 偏好」页自动检测连续拒绝修改建议与高频视图调整模式，提炼候选长期规则，用户一键「采纳写入」或「忽略」。
+- **外部捕捉入口（Apple Shortcuts / 剪贴板一键速记）** `[已实现]`
+  - 通过原生 `AppIntents` 注册「存入 HarnessNotes 随记」与「搜索 HarnessNotes 知识库」至系统快捷指令与 Spotlight；主菜单与菜单栏支持 `⌥⇧⌘V` 一键将剪贴板文本存入不可变随记流。
+- **本地 MCP Server（`harness-mcp`）** `[已实现]`
+  - 在 `Packages/HarnessCore` 提供纯 Swift 6 stdio JSON-RPC 2.0 MCP 服务（`MCPServerEngine` + `harness-mcp`），暴露 6 项受控工具（`search_knowledge` / `list_anchors` / `read_anchor` / `capture_raw_entry` / `propose_anchor_edit` / `list_recent_raw`）与 `resources/list` + `resources/read`，严守受保护笔记安全阀；设置页支持一键复制客户端 JSON 配置。
 
 ---
 
@@ -92,5 +99,5 @@
 | **Markdown 批量导入与导出** | `[已实现]` | 支持导入单个 `.md` 或整个目录（自动剥离 YAML frontmatter，可导入为随记或受保护笔记并自动建书签分组）；支持复制与导出标准 `.md`。 |
 | **跨设备同步友好模式** | `[已实现]` | 支持一键将 `index.sqlite` 移至本机 `~/Library/Caches/HarnessNotes/<hash>/`，Vault 内保持 100% 纯文本，适配 iCloud Drive / Git / Syncthing。 |
 | **浅色 / 深色原生视觉体系** | `[已实现]` | `HarnessTheme` 动态表面色，彻底解决浅色模式灰暗问题。 |
-| **本地 MCP Server 暴露** | `[规划中 · M5]` | 将检索、溯源读取、写入随记与向受保护笔记提交修改建议暴露给外部 Coding Agent。 |
+| **本地 MCP Server 暴露** | `[已实现]` | `harness-mcp`（stdio JSON-RPC 2.0）安全暴露检索、只读、随记写入与受保护修改建议提案给外部 Coding Agent。 |
 | **MLX Swift 纯端侧推理** | `[规划中 · M5 / 低优]` | 可选脱离外部进程，当前已有 OpenCode Go 免费模型与 Ollama 双轨覆盖。 |

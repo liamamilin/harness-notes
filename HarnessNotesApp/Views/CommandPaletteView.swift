@@ -24,6 +24,37 @@ struct CommandPaletteView: View {
     private var entries: [PaletteEntry] {
         var list: [PaletteEntry] = []
 
+        let matchingAnchors = trimmedQuery.isEmpty
+            ? Array(appState.anchors.prefix(4))
+            : appState.anchors
+                .filter { $0.title.localizedCaseInsensitiveContains(trimmedQuery) }
+                .sorted { lhs, rhs in
+                    let lPrefix = lhs.title.lowercased().hasPrefix(trimmedQuery.lowercased())
+                    let rPrefix = rhs.title.lowercased().hasPrefix(trimmedQuery.lowercased())
+                    if lPrefix != rPrefix { return lPrefix }
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+
+        // 有匹配的受保护笔记时置顶（盲打回车秒开笔记），无匹配时将「生成 AI 视图」置顶
+        if !trimmedQuery.isEmpty, !matchingAnchors.isEmpty {
+            for doc in matchingAnchors {
+                let pending = appState.pendingHunkCount(forAnchor: doc.id)
+                list.append(
+                    PaletteEntry(
+                        id: "anchor-\(doc.id.uuidString)",
+                        section: "受保护笔记",
+                        icon: "lock.doc",
+                        title: doc.title,
+                        subtitle: pending > 0 ? "\(pending) 处修改建议待审阅" : "受保护笔记",
+                        trailing: pending > 0 ? "\(pending) 建议" : "↩"
+                    ) {
+                        dismiss()
+                        appState.openAnchorTab(doc)
+                    }
+                )
+            }
+        }
+
         if !trimmedQuery.isEmpty {
             let q = trimmedQuery
             list.append(
@@ -33,7 +64,7 @@ struct CommandPaletteView: View {
                     icon: "sparkles",
                     title: "生成 AI 视图：「\(q)」",
                     subtitle: "基于历史随记与你的 AI 偏好，在新标签页生成",
-                    trailing: "↩"
+                    trailing: matchingAnchors.isEmpty ? "↩" : nil
                 ) {
                     dismiss()
                     Task { await appState.compileIntentInNewTab(query: q) }
@@ -41,24 +72,23 @@ struct CommandPaletteView: View {
             )
         }
 
-        let matchingAnchors = trimmedQuery.isEmpty
-            ? Array(appState.anchors.prefix(4))
-            : appState.anchors.filter { $0.title.localizedCaseInsensitiveContains(trimmedQuery) }
-        for doc in matchingAnchors {
-            let pending = appState.pendingHunkCount(forAnchor: doc.id)
-            list.append(
-                PaletteEntry(
-                    id: "anchor-\(doc.id.uuidString)",
-                    section: "受保护笔记",
-                    icon: "lock.doc",
-                    title: doc.title,
-                    subtitle: pending > 0 ? "\(pending) 处修改建议待审阅" : "受保护笔记",
-                    trailing: pending > 0 ? "\(pending) 建议" : nil
-                ) {
-                    dismiss()
-                    appState.openAnchorTab(doc)
-                }
-            )
+        if trimmedQuery.isEmpty {
+            for doc in matchingAnchors {
+                let pending = appState.pendingHunkCount(forAnchor: doc.id)
+                list.append(
+                    PaletteEntry(
+                        id: "anchor-\(doc.id.uuidString)",
+                        section: "受保护笔记",
+                        icon: "lock.doc",
+                        title: doc.title,
+                        subtitle: pending > 0 ? "\(pending) 处修改建议待审阅" : "受保护笔记",
+                        trailing: pending > 0 ? "\(pending) 建议" : nil
+                    ) {
+                        dismiss()
+                        appState.openAnchorTab(doc)
+                    }
+                )
+            }
         }
 
         let matchingViews = trimmedQuery.isEmpty

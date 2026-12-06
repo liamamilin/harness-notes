@@ -69,12 +69,13 @@ struct StreamComposerView: View {
                 onCloseOutline: {
                     appState.updateEditorPrefs { $0.showOutline = false }
                 },
-                onRequestInlineCompletion: { prefix, suffix, manual in
+                onRequestInlineCompletion: { prefix, suffix, manual, onPartial in
                     await appState.requestInlineCompletion(
                         prefix: prefix,
                         suffix: suffix,
                         documentTitle: nil,
-                        manualTrigger: manual
+                        manualTrigger: manual,
+                        onPartial: onPartial
                     )
                 }
             )
@@ -82,6 +83,11 @@ struct StreamComposerView: View {
             .background(HarnessTheme.paperBackground)
 
             HStack(spacing: 10) {
+                AmbientRelatedNotesPill(appState: appState) { snippet in
+                    let current = appState.draftText(forTab: tabID)
+                    appState.updateDraft(current + snippet, forTab: tabID)
+                }
+
                 // 补全触发模式与风格快速切换菜单
                 Menu {
                     Section("触发模式") {
@@ -200,6 +206,12 @@ struct StreamComposerView: View {
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
             .padding(.trailing, appState.editorPrefs.showOutline ? 206 : 0)
+        }
+        .onChange(of: appState.draftText(forTab: tabID)) { _, newValue in
+            appState.scheduleAmbientRelatedNotesRefresh(for: newValue)
+        }
+        .onAppear {
+            appState.scheduleAmbientRelatedNotesRefresh(for: appState.draftText(forTab: tabID))
         }
     }
 

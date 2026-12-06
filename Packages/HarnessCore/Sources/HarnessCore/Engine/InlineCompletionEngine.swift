@@ -156,7 +156,8 @@ public struct InlineCompletionEngine: Sendable {
     public func complete(
         request: InlineCompletionRequest,
         provider: any LLMProvider,
-        model: String
+        model: String,
+        onPartial: (@Sendable (String) async -> Void)? = nil
     ) async throws -> String {
         // 按用户配置的 Max Prompt Tokens 预算裁剪前后文，避免上传整篇超大文档
         let promptBudget = min(32768, max(256, request.maxPromptTokens))
@@ -212,34 +213,20 @@ public struct InlineCompletionEngine: Sendable {
 
         if isEN {
             systemPrompt = """
-            You are a high-signal cognitive co-thinking ghost-text engine inside a personal note editor. Style: "\(request.style.name)".
-            \(Self.englishInstruction(for: request.style))
-
-            Rules:
-            1. Output ONLY the exact text to insert right at <CURSOR> — no quotes, labels, or meta commentary.
-            2. NEVER output lazy, obvious, or low-value tails like "etc.", "and so on", "and more", "for example...", or empty clichés. If the user is listing items, either name the single most illuminating missing element or synthesize the unifying concept/mechanism behind the list.
-            3. Every completion must add real cognitive delta: a sharper abstraction, underlying mechanism, crisp contrast, or non-obvious implication.
-            4. Never repeat text before <CURSOR>; stay within ~\(maxChars) characters and match the language before <CURSOR>.
-            5. Connect seamlessly at <CURSOR> (start with a leading space only when grammar requires one).\(contextBlock)
+            Ghost-text co-thinking engine. Style: "\(request.style.name)" — \(Self.englishInstruction(for: request.style))
+            Rules: Output ONLY the raw continuation at <CURSOR> (no quotes/labels). Never output filler ("etc.", "and so on"). Add sharp cognitive value within ~\(maxChars) chars, matching the language before <CURSOR>, without repeating prefix.\(contextBlock)
             """
             userPrompt = hasSuffix
-                ? "Fill in at <CURSOR> with a sharp, high-insight continuation that connects to the text after it:\n\n\(prefixTail)<CURSOR>\(suffixHead)"
-                : "Continue right at <CURSOR> with a crisp, cognition-expanding continuation:\n\n\(prefixTail)<CURSOR>"
+                ? "Fill at <CURSOR> connecting to suffix:\n\(prefixTail)<CURSOR>\(suffixHead)"
+                : "Continue at <CURSOR>:\n\(prefixTail)<CURSOR>"
         } else {
             systemPrompt = """
-            你是个人认知笔记系统里的「高密度思考共创」行内幽灵字引擎。当前风格：「\(request.style.name)」
-            风格指令：\(request.style.systemInstruction)
-
-            规则：
-            1. 只输出紧接 <CURSOR> 之后应直接插入的续写文本；严禁引号、前缀标签、解释或客套话。
-            2. 严禁输出毫无信息量的敷衍收尾（如「等等」「之类的」「etc.」「综上所述」「换句话说」）。如果用户在列举要素，要么补出最关键却容易漏掉的那个维度，要么直接点破这些要素共同指向的底层机制或核心抽象。
-            3. 每次续写都必须提供真实的认知增量：更锋利的本质提炼、底层因果、关键对比或反直觉推论，让用户有「眼前一亮」的启发感。
-            4. 严禁重复 <CURSOR> 之前的内容；控制在约 \(maxChars) 字以内，与前文保持同语种。
-            5. 与光标处自然衔接，不无故加前导空格。\(contextBlock)
+            个人笔记行内幽灵字引擎。风格：「\(request.style.name)」——\(request.style.systemInstruction)
+            规则：只输出紧接 <CURSOR> 的续写正文（禁引号/标签/解释）；禁敷衍收尾（如「等等」「etc.」「综上所述」）；提供真实认知增量，不重复前文，控制在约 \(maxChars) 字以内且同语种衔接。\(contextBlock)
             """
             userPrompt = hasSuffix
-                ? "请在 <CURSOR> 处补全高密度、能拓宽认知的续写（需自然衔接后文）：\n\n\(prefixTail)<CURSOR>\(suffixHead)"
-                : "请紧接 <CURSOR> 处续写一句有启发感、能把思路往深推一层的内容：\n\n\(prefixTail)<CURSOR>"
+                ? "在 <CURSOR> 处补全并衔接后文：\n\(prefixTail)<CURSOR>\(suffixHead)"
+                : "紧接 <CURSOR> 处续写：\n\(prefixTail)<CURSOR>"
         }
 
         // 尊重用户配置的 maxOutputTokens（0 = 不限制，交由客户端按可见字符上限实时断流，避免思考型对话模型被截断为空）
@@ -260,10 +247,18 @@ public struct InlineCompletionEngine: Sendable {
         )
 
         var buffer = ""
+        var lastEmitted = ""
         let hardCap = maxChars + 28
         for try await chunk in stream {
             if Task.isCancelled { return "" }
             buffer.append(chunk)
+            if let onPartial {
+                let preview = Self.sanitizeCompletion(buffer, prefix: prefixTail, maxChars: maxChars)
+                if !preview.isEmpty && preview != lastEmitted {
+                    lastEmitted = preview
+                    await onPartial(preview)
+                }
+            }
             if buffer.count >= hardCap {
                 break
             }
@@ -316,6 +311,18 @@ public struct InlineCompletionEngine: Sendable {
         // 去重：如果模型不小心重复了 prefix 末尾的若干字符，精准剥除重叠部分
         let overlapTrimmed = stripPrefixOverlap(completion: text, prefix: prefix)
         text = overlapTrimmed
+
+        // 边界空格修正：避免前文已有空格时产生双空格，或标点前出现多余前导空格
+        if prefix.hasSuffix(" ") || prefix.hasSuffix("\t") {
+            while text.hasPrefix(" ") {
+                text.removeFirst()
+            }
+        }
+        let noSpaceBeforePunct: Set<Character> = [",", ".", ";", ":", "!", "?", "，", "。", "；", "：", "！", "？", "、"]
+        while text.hasPrefix(" "), text.count >= 2,
+              noSpaceBeforePunct.contains(text[text.index(after: text.startIndex)]) {
+            text.removeFirst()
+        }
 
         // 去掉开头多余换行（除非是列表展开风格）
         while text.hasPrefix("\n\n") {
