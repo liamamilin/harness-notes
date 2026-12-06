@@ -215,6 +215,63 @@ func nimbalystHunkLevelAcceptAndReject() async throws {
     #expect(!finalContent.contains("不需要的第三节"))
 }
 
+@Test("HunkMatcher 多行唯一命中才替换，对不上或重复时拒绝合并")
+func hunkMatcherRejectsAmbiguousQuotes() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+
+    let anchorStore = try AnchorStore(layout: layout)
+    let original = "# 标题\n\n第一段保持。\n第二段也保持。\n\n重复句子。\n\n重复句子。"
+    let doc = try await anchorStore.createAnchor(title: "匹配测试", markdown: original, isLocked: true)
+
+    #expect(HunkMatcher.placement(originalText: "第一段保持。\n第二段也保持。", in: original) == .replace(startLine: 2))
+    #expect(HunkMatcher.placement(originalText: "", in: original) == .append)
+    #expect(HunkMatcher.placement(originalText: "不存在的句子", in: original) == .unmatched)
+    #expect(HunkMatcher.placement(originalText: "重复句子。", in: original) == .unmatched)
+
+    let missing = DiffHunk(originalText: "不存在的句子", proposedText: "不该出现", rationale: "测拒绝")
+    let duplicate = DiffHunk(originalText: "重复句子。", proposedText: "只该改一处", rationale: "测重复")
+    let proposal = ChangeProposal(
+        targetAnchorID: doc.id,
+        sourceRawEntryIDs: [],
+        rationale: "拒绝合并",
+        diffPatch: "",
+        hunks: [missing, duplicate]
+    )
+    _ = try await anchorStore.submitProposal(proposal)
+
+    do {
+        _ = try await anchorStore.acceptHunk(proposalID: proposal.id, hunkID: missing.id)
+        Issue.record("对不上的引用不应合并")
+    } catch let error as AnchorStoreError {
+        if case .hunkOriginalNotUnique = error {
+        } else {
+            Issue.record("错误类型不匹配：\(error)")
+        }
+    }
+
+    let multiline = DiffHunk(
+        originalText: "第一段保持。\n第二段也保持。",
+        proposedText: "两段已合并改写。",
+        rationale: "多行替换"
+    )
+    let replaceProposal = ChangeProposal(
+        targetAnchorID: doc.id,
+        sourceRawEntryIDs: [],
+        rationale: "多行",
+        diffPatch: "",
+        hunks: [multiline]
+    )
+    _ = try await anchorStore.submitProposal(replaceProposal)
+    _ = try await anchorStore.acceptHunk(proposalID: replaceProposal.id, hunkID: multiline.id)
+
+    let content = try await anchorStore.readContent(of: doc)
+    #expect(content.contains("两段已合并改写。"))
+    #expect(!content.contains("不该出现"))
+    #expect(!content.contains("只该改一处"))
+    #expect(content.contains("重复句子。"))
+}
+
 @Test("Anchor 重命名、首行标题自动同步、删除清理及动态视图 ID 去重")
 func anchorLifecycleAndViewDeduplication() async throws {
     let layout = try makeTempVaultLayout()

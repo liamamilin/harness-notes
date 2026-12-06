@@ -457,8 +457,9 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
         wireCallbacks(on: textView, coordinator: context.coordinator)
 
         if context.coordinator.lastCommittedString != text, textView.string != text {
+            let previous = textView.string
             context.coordinator.lastCommittedString = text
-            textView.string = text
+            replacePreservingSelection(in: textView, from: previous, to: text)
             LiveMarkdownStyler.apply(to: textView, preferences: preferences)
             textView.needsDisplay = true
         } else if prefsChanged {
@@ -475,6 +476,48 @@ private struct MarkdownTextViewRepresentable: NSViewRepresentable {
             textView.needsDisplay = true
         }
         textView.updateEditorialInsets(forWidth: scrollView.bounds.width, viewportHeight: scrollView.bounds.height)
+    }
+
+    /// 预览侧改动只替换变化区间，避免整篇赋值把光标打回开头。
+    private func replacePreservingSelection(in textView: NSTextView, from old: String, to new: String) {
+        let oldNS = old as NSString
+        let newNS = new as NSString
+        let oldLen = oldNS.length
+        let newLen = newNS.length
+        var prefix = 0
+        while prefix < oldLen && prefix < newLen && oldNS.character(at: prefix) == newNS.character(at: prefix) {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < (oldLen - prefix) && suffix < (newLen - prefix)
+            && oldNS.character(at: oldLen - 1 - suffix) == newNS.character(at: newLen - 1 - suffix) {
+            suffix += 1
+        }
+        let changeLength = oldLen - prefix - suffix
+        let inserted = newNS.substring(with: NSRange(location: prefix, length: newLen - prefix - suffix))
+        let delta = newLen - oldLen
+        let selected = textView.selectedRange()
+
+        textView.undoManager?.disableUndoRegistration()
+        textView.textStorage?.replaceCharacters(
+            in: NSRange(location: prefix, length: changeLength),
+            with: inserted
+        )
+        textView.undoManager?.enableUndoRegistration()
+
+        let editEnd = prefix + changeLength
+        let newSelection: NSRange
+        if NSMaxRange(selected) <= prefix {
+            newSelection = selected
+        } else if selected.location >= editEnd {
+            let location = min(max(0, selected.location + delta), newLen)
+            let length = min(selected.length, max(0, newLen - location))
+            newSelection = NSRange(location: location, length: length)
+        } else {
+            let caret = min(max(0, prefix + changeLength + delta), newLen)
+            newSelection = NSRange(location: caret, length: 0)
+        }
+        textView.setSelectedRange(newSelection)
     }
 
     private func wireCallbacks(on textView: HarnessTextView, coordinator: Coordinator) {

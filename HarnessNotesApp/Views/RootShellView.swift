@@ -1340,16 +1340,22 @@ private struct ExternalFileEditorView: View {
         }
         .background(HarnessTheme.paperBackground)
         .onAppear {
-            draftContent = diskContent
-            saveState = .saved
+            if let pending = appState.pendingExternalDraft(path: filePath) {
+                draftContent = pending
+                saveState = .dirty
+            } else {
+                draftContent = diskContent
+                saveState = .saved
+            }
         }
         .onDisappear {
             autoSaveTask?.cancel()
             if draftContent != diskContent {
-                appState.saveExternalFile(path: filePath, content: draftContent, isAutoSave: true)
+                _ = appState.saveExternalFile(path: filePath, content: draftContent, isAutoSave: true)
             }
         }
         .onChange(of: draftContent) { _, newValue in
+            appState.noteExternalDraft(path: filePath, content: newValue)
             guard newValue != diskContent else {
                 saveState = .saved
                 return
@@ -1363,9 +1369,8 @@ private struct ExternalFileEditorView: View {
             }
         }
         .onChange(of: diskContent) { _, newValue in
-            if saveState != .dirty && draftContent != newValue {
+            if saveState == .saved && draftContent != newValue {
                 draftContent = newValue
-                saveState = .saved
             }
         }
     }
@@ -1483,10 +1488,10 @@ private struct ExternalFileEditorView: View {
     private func saveNow(isAutoSave: Bool) {
         autoSaveTask?.cancel()
         let contentToSave = draftContent
+        appState.noteExternalDraft(path: filePath, content: contentToSave)
         saveState = .saving
-        appState.saveExternalFile(path: filePath, content: contentToSave, isAutoSave: isAutoSave)
-        if draftContent == contentToSave {
-            saveState = .saved
-        }
+        let ok = appState.saveExternalFile(path: filePath, content: contentToSave, isAutoSave: isAutoSave)
+        guard draftContent == contentToSave else { return }
+        saveState = ok ? .saved : .dirty
     }
 }

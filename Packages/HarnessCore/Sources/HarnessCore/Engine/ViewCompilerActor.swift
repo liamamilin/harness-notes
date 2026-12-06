@@ -280,9 +280,8 @@ public actor ViewCompilerActor {
 
         if let parsed = Self.parseStructuredAnchorEdit(from: trimmedRaw) {
             let candidateOrig = parsed.originalQuote.trimmingCharacters(in: .whitespacesAndNewlines)
-            if parsed.mode == "replace",
-               !candidateOrig.isEmpty,
-               currentMarkdown.contains(candidateOrig) {
+            if parsed.mode == "replace", !candidateOrig.isEmpty {
+                // 保留原文引用。对不上或出现多次时，审阅界面标为无法合并，而不是悄悄追加到文末。
                 originalQuote = candidateOrig
             }
             if !parsed.proposedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

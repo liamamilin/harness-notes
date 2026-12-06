@@ -128,16 +128,22 @@ struct AnchorReviewView: View {
             )
         }
         .onAppear {
-            draftContent = currentMarkdown
-            saveState = .saved
+            if let pending = appState.pendingAnchorDraft(anchorID: anchorID) {
+                draftContent = pending
+                saveState = .dirty
+            } else {
+                draftContent = currentMarkdown
+                saveState = .saved
+            }
             mode = pendingPairs.isEmpty ? .rawWrite : .inlineReview
-            appState.scheduleAmbientRelatedNotesRefresh(for: currentMarkdown, excludingAnchorID: anchorID)
+            appState.scheduleAmbientRelatedNotesRefresh(for: draftContent, excludingAnchorID: anchorID)
         }
         .onDisappear {
             autoSaveTask?.cancel()
-            if draftContent != currentMarkdown {
-                let latest = draftContent
-                Task { await appState.saveAnchorEdit(anchorID: anchorID, newContent: latest, isAutoSave: true) }
+            let latest = draftContent
+            appState.noteAnchorDraft(anchorID: anchorID, content: latest)
+            if latest != currentMarkdown {
+                Task { _ = await appState.saveAnchorEdit(anchorID: anchorID, newContent: latest, isAutoSave: true) }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
@@ -151,6 +157,7 @@ struct AnchorReviewView: View {
             }
         }
         .onChange(of: draftContent) { _, newValue in
+            appState.noteAnchorDraft(anchorID: anchorID, content: newValue)
             appState.scheduleAmbientRelatedNotesRefresh(for: newValue, excludingAnchorID: anchorID)
             guard newValue != currentMarkdown else {
                 saveState = .saved
@@ -159,10 +166,9 @@ struct AnchorReviewView: View {
             scheduleAutoSave(content: newValue)
         }
         .onChange(of: currentMarkdown) { _, newValue in
-            // 严防吞字：仅在本地没有未落盘的新输入时才同步外部变更或保存回流
-            if saveState != .dirty && draftContent != newValue {
+            // 保存进行中或本地还有新输入时，不用磁盘回流覆盖草稿
+            if saveState == .saved && draftContent != newValue {
                 draftContent = newValue
-                saveState = .saved
             }
         }
         .onChange(of: pendingPairs.count) { oldCount, newCount in
@@ -544,12 +550,12 @@ struct AnchorReviewView: View {
     private func saveNow(isAutoSave: Bool) {
         autoSaveTask?.cancel()
         let contentToSave = draftContent
+        appState.noteAnchorDraft(anchorID: anchorID, content: contentToSave)
         saveState = .saving
         Task {
-            await appState.saveAnchorEdit(anchorID: anchorID, newContent: contentToSave, isAutoSave: isAutoSave)
-            if draftContent == contentToSave {
-                saveState = .saved
-            }
+            let ok = await appState.saveAnchorEdit(anchorID: anchorID, newContent: contentToSave, isAutoSave: isAutoSave)
+            guard draftContent == contentToSave else { return }
+            saveState = ok ? .saved : .dirty
         }
     }
 
@@ -563,40 +569,44 @@ struct AnchorReviewView: View {
 
     private var nimbalystInlineDiffSheet: some View {
         let lines = currentMarkdown.components(separatedBy: "\n")
-        let matched = matchHunksToLines(lines: lines, pendingPairs: pendingPairs)
+        let matched = matchHunks(in: currentMarkdown, pendingPairs: pendingPairs)
         let mermaidBlocks = extractMermaidLineRanges(lines: lines)
 
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        if let mermaid = mermaidBlocks.startMap[idx] {
+                        if let replacements = matched.replacementsByLine[idx], !replacements.isEmpty {
+                            ForEach(replacements) { replacement in
+                                NimbalystHunkInlineBlock(
+                                    hunk: replacement.hunk,
+                                    isFocused: focusedHunkID == replacement.hunk.id,
+                                    canAccept: true,
+                                    unavailableReason: nil,
+                                    onAccept: { editedText in
+                                        Task {
+                                            await appState.acceptHunk(
+                                                proposalID: replacement.proposal.id,
+                                                hunkID: replacement.hunk.id,
+                                                editedProposedText: editedText
+                                            )
+                                        }
+                                    },
+                                    onReject: {
+                                        Task {
+                                            await appState.rejectHunk(
+                                                proposalID: replacement.proposal.id,
+                                                hunkID: replacement.hunk.id
+                                            )
+                                        }
+                                    }
+                                )
+                                .id(replacement.hunk.id)
+                            }
+                        } else if let mermaid = mermaidBlocks.startMap[idx] {
                             MermaidDiagramView(source: mermaid)
                         } else if mermaidBlocks.skipIndices.contains(idx) {
                             EmptyView()
-                        } else if let replacement = matched.replacementsByLine[idx] {
-                            NimbalystHunkInlineBlock(
-                                hunk: replacement.hunk,
-                                isFocused: focusedHunkID == replacement.hunk.id,
-                                onAccept: { editedText in
-                                    Task {
-                                        await appState.acceptHunk(
-                                            proposalID: replacement.proposal.id,
-                                            hunkID: replacement.hunk.id,
-                                            editedProposedText: editedText
-                                        )
-                                    }
-                                },
-                                onReject: {
-                                    Task {
-                                        await appState.rejectHunk(
-                                            proposalID: replacement.proposal.id,
-                                            hunkID: replacement.hunk.id
-                                        )
-                                    }
-                                }
-                            )
-                            .id(replacement.hunk.id)
                         } else {
                             QuietDocumentLine(line: line, resolveAssetURL: { appState.resolveAssetURL(for: $0) })
                                 .onTapGesture(count: 2) {
@@ -605,29 +615,17 @@ struct AnchorReviewView: View {
                         }
                     }
 
-                    ForEach(matched.trailingAdditions, id: \.hunk.id) { item in
-                        NimbalystHunkInlineBlock(
-                            hunk: item.hunk,
-                            isFocused: focusedHunkID == item.hunk.id,
-                            onAccept: { editedText in
-                                Task {
-                                    await appState.acceptHunk(
-                                        proposalID: item.proposal.id,
-                                        hunkID: item.hunk.id,
-                                        editedProposedText: editedText
-                                    )
-                                }
-                            },
-                            onReject: {
-                                Task {
-                                    await appState.rejectHunk(
-                                        proposalID: item.proposal.id,
-                                        hunkID: item.hunk.id
-                                    )
-                                }
-                            }
+                    ForEach(matched.trailingAdditions) { item in
+                        hunkCard(item, canAccept: true, unavailableReason: nil)
+                            .padding(.top, 8)
+                    }
+
+                    ForEach(matched.unmatched) { item in
+                        hunkCard(
+                            item,
+                            canAccept: false,
+                            unavailableReason: "原文未找到或出现多次，无法合并"
                         )
-                        .id(item.hunk.id)
                         .padding(.top, 8)
                     }
                 }
@@ -647,26 +645,63 @@ struct AnchorReviewView: View {
         }
     }
 
-    private struct MatchedHunks {
-        var replacementsByLine: [Int: (proposal: ChangeProposal, hunk: DiffHunk)] = [:]
-        var trailingAdditions: [(proposal: ChangeProposal, hunk: DiffHunk)] = []
+    private struct ReviewedHunk: Identifiable {
+        let proposal: ChangeProposal
+        let hunk: DiffHunk
+        var id: UUID { hunk.id }
     }
 
-    private func matchHunksToLines(
-        lines: [String],
+    private struct MatchedHunks {
+        var replacementsByLine: [Int: [ReviewedHunk]] = [:]
+        var trailingAdditions: [ReviewedHunk] = []
+        var unmatched: [ReviewedHunk] = []
+    }
+
+    private func matchHunks(
+        in document: String,
         pendingPairs: [(proposal: ChangeProposal, hunk: DiffHunk)]
     ) -> MatchedHunks {
         var result = MatchedHunks()
         for pair in pendingPairs {
-            let orig = pair.hunk.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !orig.isEmpty,
-               let lineIndex = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).contains(orig) }) {
-                result.replacementsByLine[lineIndex] = pair
-            } else {
-                result.trailingAdditions.append(pair)
+            let item = ReviewedHunk(proposal: pair.proposal, hunk: pair.hunk)
+            switch HunkMatcher.placement(originalText: pair.hunk.originalText, in: document) {
+            case .replace(let startLine):
+                result.replacementsByLine[startLine, default: []].append(item)
+            case .append:
+                result.trailingAdditions.append(item)
+            case .unmatched:
+                result.unmatched.append(item)
             }
         }
         return result
+    }
+
+    @ViewBuilder
+    private func hunkCard(_ item: ReviewedHunk, canAccept: Bool, unavailableReason: String?) -> some View {
+        NimbalystHunkInlineBlock(
+            hunk: item.hunk,
+            isFocused: focusedHunkID == item.hunk.id,
+            canAccept: canAccept,
+            unavailableReason: unavailableReason,
+            onAccept: { editedText in
+                Task {
+                    await appState.acceptHunk(
+                        proposalID: item.proposal.id,
+                        hunkID: item.hunk.id,
+                        editedProposedText: editedText
+                    )
+                }
+            },
+            onReject: {
+                Task {
+                    await appState.rejectHunk(
+                        proposalID: item.proposal.id,
+                        hunkID: item.hunk.id
+                    )
+                }
+            }
+        )
+        .id(item.hunk.id)
     }
 
     private struct MermaidRanges {
@@ -704,6 +739,8 @@ struct AnchorReviewView: View {
 private struct NimbalystHunkInlineBlock: View {
     let hunk: DiffHunk
     let isFocused: Bool
+    let canAccept: Bool
+    let unavailableReason: String?
     let onAccept: (String?) -> Void
     let onReject: () -> Void
 
@@ -781,14 +818,21 @@ private struct NimbalystHunkInlineBlock: View {
             }
 
             HStack(spacing: 10) {
-                Text(hunk.rationale)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let unavailableReason {
+                        Text(unavailableReason)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.orange)
+                    }
+                    Text(hunk.rationale)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
 
                 Spacer()
 
-                if isEditing {
+                if isEditing && canAccept {
                     Button("取消") {
                         isEditing = false
                     }
@@ -810,30 +854,32 @@ private struct NimbalystHunkInlineBlock: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                    Button("编辑") {
-                        editedDraft = hunk.proposedText
-                        isEditing = true
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-
                     Button("拒绝", action: onReject)
                         .buttonStyle(.plain)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
 
-                    Button {
-                        onAccept(nil)
-                    } label: {
-                        Text("接受")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3.5)
-                            .background(Color.green.opacity(0.16), in: Capsule())
+                    if canAccept {
+                        Button("编辑") {
+                            editedDraft = hunk.proposedText
+                            isEditing = true
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+
+                        Button {
+                            onAccept(nil)
+                        } label: {
+                            Text("接受")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3.5)
+                                .background(Color.green.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12)

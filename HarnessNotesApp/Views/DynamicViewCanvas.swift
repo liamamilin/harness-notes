@@ -167,7 +167,7 @@ struct RenderedMarkdownBlocks: View {
 
     private enum Block: Identifiable {
         case frontmatter(id: Int, pairs: [(key: String, value: String)])
-        case callout(id: Int, kind: CalloutKind, title: String, lines: [(lineIndex: Int, text: String)])
+        case callout(id: Int, kind: CalloutKind, title: String, foldKey: String, lines: [(lineIndex: Int, text: String)])
         case mermaid(id: Int, source: String)
         case code(id: Int, language: String, body: String)
         case table(id: Int, headerLineIndex: Int, headers: [String], rows: [(lineIndex: Int, cells: [String])])
@@ -176,7 +176,7 @@ struct RenderedMarkdownBlocks: View {
         var id: Int {
             switch self {
             case .frontmatter(let id, _): return id
-            case .callout(let id, _, _, _): return id
+            case .callout(let id, _, _, _, _): return id
             case .mermaid(let id, _): return id
             case .code(let id, _, _): return id
             case .table(let id, _, _, _): return id
@@ -197,13 +197,18 @@ struct RenderedMarkdownBlocks: View {
             guard case .line(_, let idx, _) = self, headingLevel != nil else { return nil }
             return idx
         }
+
+        var headingTitle: String? {
+            guard let level = headingLevel, case .line(_, _, let text) = self else { return nil }
+            return String(text.trimmingCharacters(in: .whitespaces).dropFirst(level + 1))
+        }
     }
 
     // 仅在文档内容真正变化时更新缓存的 Block 列表，避免悬停/打字触发全篇重解析
     @State private var cachedBlocks: [Block] = []
     @State private var activeCellKey: TableCellKey?
-    @State private var collapsedHeadingLines: Set<Int> = []
-    @State private var collapsedCalloutIDs: Set<Int> = []
+    @State private var collapsedHeadingPaths: Set<String> = []
+    @State private var collapsedCalloutKeys: Set<String> = []
     @State private var isFrontmatterExpanded: Bool = true
 
     private var isInlineEditable: Bool {
@@ -228,6 +233,7 @@ struct RenderedMarkdownBlocks: View {
         var result: [Block] = []
         var idx = 0
         var counter = 0
+        var calloutCounts: [String: Int] = [:]
 
         // 1. 识别顶部 YAML Frontmatter
         if lines.first?.trimmingCharacters(in: .whitespaces) == "---" {
@@ -284,7 +290,16 @@ struct RenderedMarkdownBlocks: View {
                     bodyLines.append((idx, content))
                     idx += 1
                 }
-                result.append(.callout(id: counter, kind: kind, title: title, lines: bodyLines))
+                let identity = "\(kind.rawValue)|\(title)"
+                let ordinal = calloutCounts[identity, default: 0]
+                calloutCounts[identity] = ordinal + 1
+                result.append(.callout(
+                    id: counter,
+                    kind: kind,
+                    title: title,
+                    foldKey: "\(identity)|\(ordinal)",
+                    lines: bodyLines
+                ))
                 counter += 1
                 continue
             } else if trimmed.hasPrefix("|"),
@@ -312,25 +327,37 @@ struct RenderedMarkdownBlocks: View {
         return result
     }
 
-    private var visibleBlocks: [(block: Block, isFoldedHeading: Bool)] {
+    private struct VisibleItem {
+        let block: Block
+        let isFoldedHeading: Bool
+        let headingPath: String?
+    }
+
+    private var visibleBlocks: [VisibleItem] {
         let source = cachedBlocks.isEmpty && !markdown.isEmpty ? Self.parseBlocks(from: markdown) : cachedBlocks
-        var result: [(Block, Bool)] = []
+        var result: [VisibleItem] = []
         var activeFoldLevel: Int? = nil
+        var headingStack: [(level: Int, title: String)] = []
 
         for block in source {
-            if let level = block.headingLevel, let lineIdx = block.headingLineIndex {
+            if let level = block.headingLevel, let title = block.headingTitle {
+                while let last = headingStack.last, last.level >= level {
+                    headingStack.removeLast()
+                }
+                headingStack.append((level, title))
+                let path = headingStack.map(\.title).joined(separator: " / ")
                 if let foldLevel = activeFoldLevel, level <= foldLevel {
                     activeFoldLevel = nil
                 }
                 if activeFoldLevel == nil {
-                    let folded = collapsedHeadingLines.contains(lineIdx)
-                    result.append((block, folded))
+                    let folded = collapsedHeadingPaths.contains(path)
+                    result.append(VisibleItem(block: block, isFoldedHeading: folded, headingPath: path))
                     if folded {
                         activeFoldLevel = level
                     }
                 }
             } else if activeFoldLevel == nil {
-                result.append((block, false))
+                result.append(VisibleItem(block: block, isFoldedHeading: false, headingPath: nil))
             }
         }
         return result
@@ -342,8 +369,8 @@ struct RenderedMarkdownBlocks: View {
                 switch item.block {
                 case .frontmatter(_, let pairs):
                     renderFrontmatter(pairs: pairs)
-                case .callout(let id, let kind, let title, let lines):
-                    renderCallout(id: id, kind: kind, title: title, lines: lines)
+                case .callout(_, let kind, let title, let foldKey, let lines):
+                    renderCallout(foldKey: foldKey, kind: kind, title: title, lines: lines)
                 case .mermaid(_, let source):
                     MermaidDiagramView(source: source)
                 case .code(_, let lang, let body):
@@ -390,11 +417,12 @@ struct RenderedMarkdownBlocks: View {
                             handleToggleLineTask(lineIndex)
                         } : nil,
                         onToggleFoldHeading: {
+                            guard let path = item.headingPath else { return }
                             withAnimation(.easeOut(duration: 0.14)) {
-                                if collapsedHeadingLines.contains(lineIndex) {
-                                    collapsedHeadingLines.remove(lineIndex)
+                                if collapsedHeadingPaths.contains(path) {
+                                    collapsedHeadingPaths.remove(path)
                                 } else {
-                                    collapsedHeadingLines.insert(lineIndex)
+                                    collapsedHeadingPaths.insert(path)
                                 }
                             }
                         },
@@ -469,15 +497,15 @@ struct RenderedMarkdownBlocks: View {
     // MARK: - Callout 提示卡片（Obsidian / GitHub 风格）
 
     @ViewBuilder
-    private func renderCallout(id: Int, kind: CalloutKind, title: String, lines: [(lineIndex: Int, text: String)]) -> some View {
-        let isCollapsed = collapsedCalloutIDs.contains(id)
+    private func renderCallout(foldKey: String, kind: CalloutKind, title: String, lines: [(lineIndex: Int, text: String)]) -> some View {
+        let isCollapsed = collapsedCalloutKeys.contains(foldKey)
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(.easeOut(duration: 0.14)) {
                     if isCollapsed {
-                        collapsedCalloutIDs.remove(id)
+                        collapsedCalloutKeys.remove(foldKey)
                     } else {
-                        collapsedCalloutIDs.insert(id)
+                        collapsedCalloutKeys.insert(foldKey)
                     }
                 }
             } label: {

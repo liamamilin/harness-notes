@@ -365,6 +365,9 @@ final class AppState {
     var anchors: [AnchorDocument] = []
     var anchorContents: [UUID: String] = [:]
     var externalFileContents: [String: String] = [:]
+    /// 尚未成功落盘的笔记草稿。退出和重新打开标签时以这里为准，避免用旧内存覆盖新输入。
+    private var dirtyAnchorDrafts: [UUID: String] = [:]
+    private var dirtyExternalDrafts: [String: String] = [:]
     var proposals: [ChangeProposal] = []
 
     // MARK: - 个人认知宪法 & 后台园艺 (GardeningActor)
@@ -1725,16 +1728,60 @@ final class AppState {
         }
     }
 
-    func saveExternalFile(path: String, content: String, isAutoSave: Bool = false) {
+    @discardableResult
+    func saveExternalFile(path: String, content: String, isAutoSave: Bool = false) -> Bool {
         let url = URL(fileURLWithPath: path)
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
             externalFileContents[path] = content
+            if dirtyExternalDrafts[path] == content {
+                dirtyExternalDrafts.removeValue(forKey: path)
+            }
             if !isAutoSave {
                 showToast("已保存到原文件：\(url.lastPathComponent)")
             }
+            return true
         } catch {
+            dirtyExternalDrafts[path] = content
             lastErrorMessage = "保存外部文件失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func noteExternalDraft(path: String, content: String) {
+        if externalFileContents[path] == content {
+            dirtyExternalDrafts.removeValue(forKey: path)
+        } else {
+            dirtyExternalDrafts[path] = content
+        }
+    }
+
+    func pendingExternalDraft(path: String) -> String? {
+        dirtyExternalDrafts[path]
+    }
+
+    func noteAnchorDraft(anchorID: UUID, content: String) {
+        if anchorContents[anchorID] == content {
+            dirtyAnchorDrafts.removeValue(forKey: anchorID)
+        } else {
+            dirtyAnchorDrafts[anchorID] = content
+        }
+    }
+
+    func pendingAnchorDraft(anchorID: UUID) -> String? {
+        dirtyAnchorDrafts[anchorID]
+    }
+
+    /// 退出前调用：等笔记和外部文件写完，再结束进程。
+    func flushAllDirtyDocuments() async {
+        flushDraftsAndTabsImmediately()
+        let anchors = dirtyAnchorDrafts
+        for (id, content) in anchors {
+            _ = await saveAnchorEdit(anchorID: id, newContent: content, isAutoSave: true)
+        }
+        let files = dirtyExternalDrafts
+        for (path, content) in files {
+            _ = saveExternalFile(path: path, content: content, isAutoSave: true)
         }
     }
 
@@ -1743,6 +1790,7 @@ final class AppState {
         do {
             let content = try String(contentsOf: url, encoding: .utf8)
             externalFileContents[path] = content
+            dirtyExternalDrafts.removeValue(forKey: path)
             showToast("已从磁盘重新加载 \(url.lastPathComponent)")
         } catch {
             lastErrorMessage = "重新加载失败：\(error.localizedDescription)"
@@ -3666,13 +3714,16 @@ final class AppState {
         await sendSidePanelMessage()
     }
 
-    func saveAnchorEdit(anchorID: UUID, newContent: String, isAutoSave: Bool = false) async {
-        guard let anchorStore else { return }
+    @discardableResult
+    func saveAnchorEdit(anchorID: UUID, newContent: String, isAutoSave: Bool = false) async -> Bool {
+        guard let anchorStore else { return false }
         if isAutoSave && anchorContents[anchorID] == newContent {
-            return
+            if dirtyAnchorDrafts[anchorID] == newContent {
+                dirtyAnchorDrafts.removeValue(forKey: anchorID)
+            }
+            return true
         }
-        lastInternalWriteAt = Date()
-        anchorContents[anchorID] = newContent
+        noteAnchorDraft(anchorID: anchorID, content: newContent)
 
         // 自动保存默认不频繁产生快照（每 5 分钟最多留 1 份），手动 ⌘S 每次均留档
         let shouldSnapshot: Bool
@@ -3683,6 +3734,7 @@ final class AppState {
             shouldSnapshot = true
         }
 
+        lastInternalWriteAt = Date()
         do {
             let updated = try await anchorStore.saveUserEdit(
                 anchorID: anchorID,
@@ -3691,6 +3743,10 @@ final class AppState {
                 snapshotReason: isAutoSave ? "自动保存快照" : "手动保存前",
                 recordSnapshot: shouldSnapshot
             )
+            anchorContents[anchorID] = newContent
+            if dirtyAnchorDrafts[anchorID] == newContent {
+                dirtyAnchorDrafts.removeValue(forKey: anchorID)
+            }
             if shouldSnapshot && isAutoSave {
                 lastAutoSnapshotAtByAnchor[anchorID] = Date()
             }
@@ -3699,8 +3755,10 @@ final class AppState {
             if !isAutoSave {
                 showToast("笔记已保存")
             }
+            return true
         } catch {
             lastErrorMessage = "保存笔记失败：\(error.localizedDescription)"
+            return false
         }
     }
 

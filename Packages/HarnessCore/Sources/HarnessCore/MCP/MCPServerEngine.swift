@@ -201,6 +201,11 @@ public actor MCPServerEngine {
                 )
                 let originalQuote = (arguments["original_quote"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let rationale = (arguments["rationale"] as? String ?? "外部 MCP Agent 提交的受保护修改建议").trimmingCharacters(in: .whitespacesAndNewlines)
+                let currentMarkdown = try await anchorStore.readContent(of: anchor)
+                let placement = HunkMatcher.placement(originalText: originalQuote, in: currentMarkdown)
+                if case .unmatched = placement {
+                    return Self.toolError("original_quote 在目标笔记中找不到，或出现了多次。请贴出更完整、且只出现一次的原文片段。未提交建议。")
+                }
 
                 let finalRationale = rationale.isEmpty ? "外部 MCP Agent 提交的受保护修改建议" : rationale
                 let hunk = DiffHunk(
@@ -221,7 +226,7 @@ public actor MCPServerEngine {
                 )
                 let saved = try await anchorStore.submitProposal(proposal)
                 return Self.toolSuccess(
-                    "已提交受保护笔记的行内修改建议（原文零改动，需用户在 HarnessNotes 中逐条审阅接受）：\n- proposal_id: \(saved.id.uuidString)\n- anchor: \(anchor.title) (\(anchor.id.uuidString))\n- mode: \(hunk.isReplacement ? "replace" : "append")"
+                    "已提交受保护笔记的行内修改建议（原文零改动，需用户在 HarnessNotes 中逐条审阅接受）：\n- proposal_id: \(saved.id.uuidString)\n- anchor: \(anchor.title) (\(anchor.id.uuidString))\n- mode: \(placement == .append ? "append" : "replace")"
                 )
 
             case "list_recent_raw":
@@ -254,17 +259,34 @@ public actor MCPServerEngine {
             return found
         }
         if let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTitle.isEmpty {
-            if let exact = anchors.first(where: { $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }) {
-                return exact
+            let exact = anchors.filter { $0.title.caseInsensitiveCompare(rawTitle) == .orderedSame }
+            if exact.count == 1, let only = exact.first {
+                return only
             }
-            if let partial = anchors.first(where: { $0.title.localizedCaseInsensitiveContains(rawTitle) }) {
-                return partial
+            if exact.count > 1 {
+                throw Self.ambiguousAnchorError(exact)
+            }
+            let partial = anchors.filter { $0.title.localizedCaseInsensitiveContains(rawTitle) }
+            if partial.count == 1, let only = partial.first {
+                return only
+            }
+            if partial.count > 1 {
+                throw Self.ambiguousAnchorError(partial)
             }
         }
         throw NSError(
             domain: "HarnessMCPServer",
             code: 404,
             userInfo: [NSLocalizedDescriptionKey: "未找到匹配的受保护笔记（请提供有效的 id 或 title）"]
+        )
+    }
+
+    private static func ambiguousAnchorError(_ anchors: [AnchorDocument]) -> NSError {
+        let lines = anchors.prefix(8).map { "- \($0.title) (\($0.id.uuidString))" }.joined(separator: "\n")
+        return NSError(
+            domain: "HarnessMCPServer",
+            code: 409,
+            userInfo: [NSLocalizedDescriptionKey: "标题匹配到多篇笔记，请改用 id：\n\(lines)"]
         )
     }
 

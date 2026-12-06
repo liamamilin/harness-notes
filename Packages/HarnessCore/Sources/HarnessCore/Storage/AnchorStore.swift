@@ -4,6 +4,7 @@ public enum AnchorStoreError: Error, LocalizedError, Sendable {
     case anchorLockedForAgentWrite(title: String)
     case anchorNotFound
     case proposalNotFound
+    case hunkOriginalNotUnique
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +14,8 @@ public enum AnchorStoreError: Error, LocalizedError, Sendable {
             return "未找到目标锚点文档。"
         case .proposalNotFound:
             return "未找到对应的变更建议（PR）。"
+        case .hunkOriginalNotUnique:
+            return "修改建议的原文片段找不到，或出现了多次，已停止合并以免改错位置。"
         }
     }
 }
@@ -259,7 +262,16 @@ public actor AnchorStore {
             content = content.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + addition + "\n"
         } else {
             for idx in proposal.hunks.indices where proposal.hunks[idx].status == .pending {
-                content = Self.applyHunk(proposal.hunks[idx], to: content)
+                let hunk = proposal.hunks[idx]
+                guard let merged = HunkMatcher.applying(
+                    originalText: hunk.originalText,
+                    proposedText: hunk.proposedText,
+                    paragraphIndex: hunk.anchorParagraphIndex,
+                    to: content
+                ) else {
+                    throw AnchorStoreError.hunkOriginalNotUnique
+                }
+                content = merged
                 proposal.hunks[idx].status = .accepted
             }
         }
@@ -312,7 +324,14 @@ public actor AnchorStore {
             }
         }
 
-        let merged = Self.applyHunk(effectiveHunk, to: current)
+        guard let merged = HunkMatcher.applying(
+            originalText: effectiveHunk.originalText,
+            proposedText: effectiveHunk.proposedText,
+            paragraphIndex: effectiveHunk.anchorParagraphIndex,
+            to: current
+        ) else {
+            throw AnchorStoreError.hunkOriginalNotUnique
+        }
         let updatedAnchor = try saveUserEdit(
             anchorID: anchor.id,
             newContent: merged,
@@ -363,22 +382,6 @@ public actor AnchorStore {
         proposals[pIdx].status = .rejected
         try saveProposals(proposals)
         return proposals[pIdx]
-    }
-
-    private static func applyHunk(_ hunk: DiffHunk, to document: String) -> String {
-        let orig = hunk.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !orig.isEmpty, let range = document.range(of: orig) {
-            var copy = document
-            copy.replaceSubrange(range, with: hunk.proposedText)
-            return copy
-        }
-        // 纯新增：按段落索引插入，或追加在末尾
-        var paragraphs = document.components(separatedBy: "\n\n")
-        if let afterIndex = hunk.anchorParagraphIndex, afterIndex >= 0, afterIndex < paragraphs.count {
-            paragraphs.insert(hunk.proposedText, at: afterIndex + 1)
-            return paragraphs.joined(separator: "\n\n")
-        }
-        return document.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + hunk.proposedText + "\n"
     }
 
     private static func recomputeProposalStatus(_ hunks: [DiffHunk]) -> ProposalStatus {

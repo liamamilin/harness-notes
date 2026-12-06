@@ -3,8 +3,23 @@ import AppKit
 import HarnessCore
 import SwiftUI
 
+@MainActor
+final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
+    var flush: (() async -> Void)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let work = flush
+        Task {
+            await work?()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
 @main
 struct HarnessNotesApp: App {
+    @NSApplicationDelegateAdaptor(AppTerminationDelegate.self) private var terminationDelegate
     @State private var appState = AppState()
 
     var body: some Scene {
@@ -13,6 +28,9 @@ struct HarnessNotesApp: App {
                 .frame(minWidth: 960, minHeight: 620)
                 .onAppear {
                     QuickCaptureController.shared.configure(appState: appState)
+                    terminationDelegate.flush = {
+                        await appState.flushAllDirtyDocuments()
+                    }
                 }
                 .onOpenURL { url in
                     appState.openExternalMarkdownFile(at: url)
