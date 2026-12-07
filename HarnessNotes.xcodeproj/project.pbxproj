@@ -26,6 +26,13 @@
 		AA0100132D00000100000001 /* LiveMarkdownStyler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200142D00000100000001 /* LiveMarkdownStyler.swift */; };
 		AA0100142D00000100000001 /* MermaidDiagramView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200152D00000100000001 /* MermaidDiagramView.swift */; };
 		AA0100152D00000100000001 /* EditorOverlays.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200162D00000100000001 /* EditorOverlays.swift */; };
+		AA0100162D00000100000001 /* AppState+Bootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200172D00000100000001 /* AppState+Bootstrap.swift */; };
+		AA0100172D00000100000001 /* AppState+Navigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200182D00000100000001 /* AppState+Navigation.swift */; };
+		AA0100182D00000100000001 /* AppState+Bookmarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200192D00000100000001 /* AppState+Bookmarks.swift */; };
+		AA0100192D00000100000001 /* AppState+Completion.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA02001A2D00000100000001 /* AppState+Completion.swift */; };
+		AA01001A2D00000100000001 /* AppState+AIAndTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA02001B2D00000100000001 /* AppState+AIAndTools.swift */; };
+		AA01001B2D00000100000001 /* AppState+HarnessTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA02001C2D00000100000001 /* AppState+HarnessTools.swift */; };
+		AA01001C2D00000100000001 /* AppState+AnchorsAndGardening.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA02001D2D00000100000001 /* AppState+AnchorsAndGardening.swift */; };
 		AA01000B2D00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA02000B2D00000100000001 /* Assets.xcassets */; };
 		AA01000C2D00000100000001 /* HarnessCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA0900012D00000100000001 /* HarnessCore */; };
 /* End PBXBuildFile section */
@@ -51,6 +58,13 @@
 		AA0200142D00000100000001 /* LiveMarkdownStyler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveMarkdownStyler.swift; sourceTree = "<group>"; };
 		AA0200152D00000100000001 /* MermaidDiagramView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidDiagramView.swift; sourceTree = "<group>"; };
 		AA0200162D00000100000001 /* EditorOverlays.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorOverlays.swift; sourceTree = "<group>"; };
+		AA0200172D00000100000001 /* AppState+Bootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Bootstrap.swift"; sourceTree = "<group>"; };
+		AA0200182D00000100000001 /* AppState+Navigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Navigation.swift"; sourceTree = "<group>"; };
+		AA0200192D00000100000001 /* AppState+Bookmarks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Bookmarks.swift"; sourceTree = "<group>"; };
+		AA02001A2D00000100000001 /* AppState+Completion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+Completion.swift"; sourceTree = "<group>"; };
+		AA02001B2D00000100000001 /* AppState+AIAndTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+AIAndTools.swift"; sourceTree = "<group>"; };
+		AA02001C2D00000100000001 /* AppState+HarnessTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+HarnessTools.swift"; sourceTree = "<group>"; };
+		AA02001D2D00000100000001 /* AppState+AnchorsAndGardening.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+AnchorsAndGardening.swift"; sourceTree = "<group>"; };
 		AA02000B2D00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA02000C2D00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA02000D2D00000100000001 /* HarnessNotes.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = HarnessNotes.entitlements; sourceTree = "<group>"; };
@@ -81,6 +95,7 @@
 			children = (
 				AA0200012D00000100000001 /* HarnessNotesApp.swift */,
 				AA0200022D00000100000001 /* AppState.swift */,
+				AA0400052D00000100000001 /* State */,
 				AA0400022D00000100000001 /* AppKit */,
 				AA0400032D00000100000001 /* Views */,
 				AA02000B2D00000100000001 /* Assets.xcassets */,
@@ -88,6 +103,20 @@
 				AA02000D2D00000100000001 /* HarnessNotes.entitlements */,
 			);
 			path = HarnessNotesApp;
+			sourceTree = "<group>";
+		};
+		AA0400052D00000100000001 /* State */ = {
+			isa = PBXGroup;
+			children = (
+				AA0200172D00000100000001 /* AppState+Bootstrap.swift */,
+				AA0200182D00000100000001 /* AppState+Navigation.swift */,
+				AA0200192D00000100000001 /* AppState+Bookmarks.swift */,
+				AA02001A2D00000100000001 /* AppState+Completion.swift */,
+				AA02001B2D00000100000001 /* AppState+AIAndTools.swift */,
+				AA02001C2D00000100000001 /* AppState+HarnessTools.swift */,
+				AA02001D2D00000100000001 /* AppState+AnchorsAndGardening.swift */,
+			);
+			path = State;
 			sourceTree = "<group>";
 		};
 		AA0400022D00000100000001 /* AppKit */ = {
@@ -207,6 +236,13 @@
 			files = (
 				AA0100012D00000100000001 /* HarnessNotesApp.swift in Sources */,
 				AA0100022D00000100000001 /* AppState.swift in Sources */,
+				AA0100162D00000100000001 /* AppState+Bootstrap.swift in Sources */,
+				AA0100172D00000100000001 /* AppState+Navigation.swift in Sources */,
+				AA0100182D00000100000001 /* AppState+Bookmarks.swift in Sources */,
+				AA0100192D00000100000001 /* AppState+Completion.swift in Sources */,
+				AA01001A2D00000100000001 /* AppState+AIAndTools.swift in Sources */,
+				AA01001B2D00000100000001 /* AppState+HarnessTools.swift in Sources */,
+				AA01001C2D00000100000001 /* AppState+AnchorsAndGardening.swift in Sources */,
 				AA0100032D00000100000001 /* QuickCapturePanel.swift in Sources */,
 				AA0100042D00000100000001 /* MarkdownEditorView.swift in Sources */,
 				AA0100052D00000100000001 /* RootShellView.swift in Sources */,
