@@ -1,6 +1,6 @@
 # 02. 系统技术架构与数据规范设计
 
-> **可验证基准日期**：2026-12-06（与当前仓库 45 个 Swift 源码文件及 18/18 通过单测完全对齐）。
+> **可验证基准日期**：2026-12-07（与当前仓库 70 个 Swift 文件对齐：`HarnessCore` 34 个核心源码 + `HarnessMCPServer` 1 个入口 + 2 个测试文件、`HarnessNotesApp` 33 个源码；`./scripts/verify.sh` 4 步全绿，单测 44/44 通过）。
 
 ---
 
@@ -8,20 +8,21 @@
 
 ```mermaid
 flowchart TB
-    subgraph UI["表现层 · macOS Native (SwiftUI + AppKit · 19 Files)"]
+    subgraph UI["表现层 · macOS Native (SwiftUI + AppKit · 33 Files)"]
         Chrome["2 层极简浏览器壳\n(多标签+会话恢复 / 书签分组 / ⌘K / Zen)"]
-        Canvas["Main Pane 纯净纸张\n(统一 Markdown 编辑器 / 实时语法隐藏 / 幽灵字补全 / 行内修改建议 / Mermaid)"]
+        Canvas["Main Pane 纯净纸张\n(统一 Markdown 编辑器 / 实时语法隐藏 / 幽灵字补全 / 行内修改建议 / Mermaid\n/ 外部 .md 原位编辑 / 编辑·分屏·阅读三态 / 文字来源标注)"]
         SidePanel["右侧 Harness AI 侧边栏\n(显式共享胶囊 / @跨文档引用 / 多会话 / 自动与仅对话模式 / 来源 / 偏好)"]
         HUD["Quick Capture 浮窗 (NSPanel)\n+ MenuBarExtra + Settings (⌘,)"]
     end
 
-    subgraph Kernel["Harness 编排与推理内核 · Swift 6 Actors (HarnessCore · 24 Files)"]
+    subgraph Kernel["Harness 编排与推理内核 · Swift 6 Actors (HarnessCore · 34 Files)"]
         Agent["AgentHarnessEngine\n15 项受控应用工具多步循环"]
         Complete["InlineCompletionEngine + Cache\n双语 FIM 补全 / LRU 前缀缓存 / 风格管理"]
         Ingest["IngestionActor\n0延迟落盘 + FTS5 + 异步 Embedding"]
         Garden["GardeningActor\n定时/定量/手动整理 + 主题 + 思考提醒 + 自动建议"]
         Compiler["ViewCompilerActor\n混合召回 + AI 视图 + 视图调整 + 精准替换 Diff"]
         Router["ModelRouter\nOpenCode Go (auto-free) / Ollama / OpenAI / Anthropic / Gemini + Apple NL"]
+        Workspace["Workspace 状态机\n标签导航与关闭恢复 / 保存代次 / 外部 .md 原位读写 / 流式请求闸门"]
     end
 
     subgraph Storage["Event-Sourced 本地透明存储 (~/Documents/HarnessVault)"]
@@ -41,17 +42,44 @@ flowchart TB
 ## 2. 工程目录与模块边界（已验证源码清单）
 
 采用 **双层解耦结构**：
-- **`Packages/HarnessCore`**（纯 Swift 6 Package，依赖 `GRDB.swift` 7.12.1，不依赖 AppKit / SwiftUI，共 25 个核心源码文件 + `HarnessMCPServer` stdio 入口）：
+- **`Packages/HarnessCore`**（纯 Swift 6 Package，依赖 `GRDB.swift` 7.12.1，不依赖 AppKit / SwiftUI，共 34 个核心源码文件 + `HarnessMCPServer` stdio 入口）：
   - `Models/`：`CoreModels.swift`（`RawEntry`、`AnchorDocument` 含 `sourceRawEntryID`、`AnchorSnapshot`、`DiffHunk`、`ChangeProposal`、`UserPolicy`、`ViewIntent`、`SteeringDiff`、`SearchHit`、`TopicCluster`、`SocraticInsight`、`GardeningRunReport`、`CompletionStyleProfile`、`CompletionSettings` 含 `enableVaultMemorySearch` 默认 `false`）
   - `Storage/`：`VaultManager.swift`、`RawStreamStore.swift`、`DatabaseManager.swift`、`AnchorStore.swift`、`PolicyStore.swift`、`BookmarkStore.swift`（含 `BookmarkFolder.parentID` 多级虚拟嵌套与防成环校验）、`DraftStore.swift`、`AssetStore.swift`、`VaultFileWatcher.swift`（`FSEvents`）、`MarkdownTransfer.swift`
   - `LLM/`：`LLMProvider.swift`（含 `FIMCompletionProvider` 协议与 `LLMRequestOptions.maxTokens`）、`OpenCodeGoProvider.swift`、`OllamaProvider.swift`（`/api/generate` FIM + `think: false`）、`CloudLLMProviders.swift`、`AppleNLEmbeddingProvider.swift`、`KeychainStore.swift`、`ModelRouter.swift`
-  - `Engine/`：`IngestionActor.swift`、`ViewCompilerActor.swift`、`GardeningActor.swift`、`AgentHarnessEngine.swift`、`InlineCompletionEngine.swift`（含双语识别、流式 `onPartial` 渐显、`isWordContinuationScalar` 词中守卫与 `InlineCompletionCache` actor）、`DemoVaultSeeder.swift`
+  - `Engine/`（11）：
+    - 推理与编排：`IngestionActor.swift`、`ViewCompilerActor.swift`、`GardeningActor.swift`、`AgentHarnessEngine.swift`、`InlineCompletionEngine.swift`（含双语识别、流式 `onPartial` 渐显、`isWordContinuationScalar` 词中守卫与 `InlineCompletionCache` actor）、`DemoVaultSeeder.swift`
+    - 写作辅助纯逻辑：
+      - `TextAuthorshipTracker.swift`：会话级文字来源追踪（iA Writer 风格），只记录 AI 生成 / 粘贴区间（UTF-16 偏移，严格升序、相邻同源合并），人类在区间内改写时自动拆分归化；纯内存，不写入 `.md`
+      - `ClipboardClippingFormatter.swift`：剪贴板含网页 URL 时，统一格式化为固定形状的随记（标题、链接、日期、引用原文），并从 WebArchive / HTML 片段提取来源 URL 与标题
+      - `WikiLinkParser.swift`：将 `[[标题]]` / `[[标题|显示名]]` / `[[标题#小节]]` 归一化为目标笔记标题，供 `⌘+点击` 跳转与笔记底部「来路」（反向链接 / 随记提及）共用
+      - `MarkdownInlinePatcher.swift`：无损 Markdown 原地补丁（按行 / 表格单元格 / 复选框精准修改且不破坏其他行字节），以及网页 HTML 粘贴转 Markdown、Markdown 导出富文本 HTML
+      - `HunkMatcher.swift`：修改建议在原文中的定位规则（多行唯一命中才替换，找不到或重复时拒绝），审阅界面与真正合并共用同一结果
+  - `Workspace/`（4，无 UI 依赖的工作区状态机，由 `AppState` 驱动并由 `WorkspaceStateRegressionTests` 覆盖）：
+    - `WorkspaceTabState.swift`：泛型值类型标签状态机（打开 / 同类复用、激活与历史栈、`⌘W` 关闭压栈、`⌘⇧T` LIFO 恢复、关闭其他、最后 1 个标签不可关、已关闭栈上限 10）
+    - `DocumentSaveLedger.swift`：按文档记录未落盘草稿与保存票据 / 代次；落盘使用票据冻结的「文档 ID + 内容快照」，乱序完成时仅最新代次回写内存，防止跨文档串写与内容回滚
+    - `ExternalMarkdownFile.swift`：外部 `.md` 原位读写（路径规范化、原子写回原路径，失败原样抛出错误，不复制进 Vault）
+    - `StreamingRequestGate.swift`：AI 流式请求代次闸门（同一时刻仅一个在途请求；停止 / 新对话后旧请求的迟到 chunk、工具回调与错误全部丢弃）
   - `MCP/`：`MCPServerEngine.swift`（JSON-RPC 2.0 协议路由 + 6 项受控本地工具与 Resources）+ `Sources/HarnessMCPServer/main.swift`（`harness-mcp` stdio 可执行入口）
-  - `Tests/HarnessCoreTests/HarnessCoreTests.swift`（18 项 Swift Testing 单测全绿）
-- **`HarnessNotesApp`**（macOS App Target，关闭 App Sandbox 以自由读写用户本地 Vault，共 19 个源码文件）：
-  - 根状态与入口：`HarnessNotesApp.swift`、`AppState.swift`（`@MainActor @Observable`）
-  - `AppKit/`：`MarkdownEditorView.swift`（统一高级编辑器 + 行内幽灵字渲染）、`LiveMarkdownStyler.swift`（实时排版与非当前行语法隐藏）、`QuickCapturePanel.swift`
-  - `Views/`：`RootShellView.swift`、`StreamComposerView.swift`、`AnchorReviewView.swift`、`RawArchiveView.swift`、`DynamicViewCanvas.swift`、`AISidePanelView.swift`、`EditorOverlays.swift`、`MermaidDiagramView.swift`、`GardeningHubView.swift`、`BookmarksManagerView.swift`、`CommandPaletteView.swift`、`PolicyConstitutionView.swift`、`SettingsView.swift`、`HarnessTheme.swift`
+  - `Tests/HarnessCoreTests/`（44 项 Swift Testing 用例全绿）：`HarnessCoreTests.swift`（23 项内核单测）、`WorkspaceStateRegressionTests.swift`（21 项 P0 回归，对应 QA 清单 T4-03/T4-06、T8-01、T8-05、T6-02/T6-03）
+- **`HarnessNotesApp`**（macOS App Target，关闭 App Sandbox 以自由读写用户本地 Vault，共 33 个源码文件）：
+  - 根状态与入口：`HarnessNotesApp.swift`（入口、菜单命令、App Intents）、`AppState.swift`（`@MainActor @Observable`，仅保留数据模型、存储属性、HarnessCore Actor 句柄、Computed Helpers 与 `init`）
+  - `State/`（7，`extension AppState` 按业务域拆分）：
+    - `AppState+Bootstrap.swift`：Vault 启动、多草稿与自动暂存、附件落盘、`FSEvents` 热监听、Markdown 导入导出
+    - `AppState+Navigation.swift`：标签页导航（驱动 `WorkspaceTabState`）、外部 `.md` 原位打开与保存、`⌘K` 命令栏
+    - `AppState+Bookmarks.swift`：书签分组与收藏
+    - `AppState+Completion.swift`：行内幽灵字补全、相关旧记录轻提示、补全实测观测仪
+    - `AppState+AIAndTools.swift`：Provider 连接测试、AI 视图编译、右侧 Harness AI 入口（`StreamingRequestGate`）、会话历史与 `@` 提及
+    - `AppState+HarnessTools.swift`：15 项受安全边界约束的 App Harness 工具执行器
+    - `AppState+AnchorsAndGardening.swift`：随记写入与混合检索、受保护笔记写作 / 自动保存（`DocumentSaveLedger`）/ 选中即 AI / 版本历史、后台整理、AI 偏好
+  - `AppKit/`（3）：`MarkdownEditorView.swift`（`MarkdownEditorController`、SwiftUI 封装与 `NSViewRepresentable`）、`LiveMarkdownStyler.swift`（实时排版、非当前行语法隐藏、文字来源下划线标注）、`QuickCapturePanel.swift`
+  - `AppKit/Editor/`（4）：
+    - `HarnessTextView.swift`：`NSTextView` 子类本体、存储属性、块级装饰绘制（引用竖条 / 分割线 / 占位符）与坐标换算
+    - `HarnessTextView+Input.swift`：格式化快捷键、键盘交互（浮窗补全导航、`⌘↩`、列表续行、`Tab` 缩进、选中包裹）、行移动 / 复制行 / 成对符号闭合 / 表格 `Tab` 跳格
+    - `HarnessTextView+EditingAndIO.swift`：Undo 兼容的格式化编辑原语、鼠标交互（勾选待办、`⌘+点击` 链接与双向引用）、粘贴与拖拽
+    - `MarkdownTextViewRepresentable+Coordinator.swift`：编辑器 `NSTextViewDelegate` 协调器
+  - `Views/`（14）：`RootShellView.swift`（含外部文件编辑视图 `ExternalFileEditorView`）、`StreamComposerView.swift`、`AnchorReviewView.swift`、`RawArchiveView.swift`、`DynamicViewCanvas.swift`、`AISidePanelView.swift`、`EditorOverlays.swift`、`MermaidDiagramView.swift`、`GardeningHubView.swift`、`BookmarksManagerView.swift`、`CommandPaletteView.swift`、`PolicyConstitutionView.swift`、`SettingsView.swift`、`HarnessTheme.swift`
+  - `Views/Anchor/`（3）：从 `AnchorReviewView` 拆出的受保护笔记子视图——`NimbalystHunkInlineBlock.swift`（单个行内修改建议块，支持就地「编辑后再接受」）、`AnchorHistorySheet.swift`（笔记版本历史弹窗）、`AnchorProvenanceFooter.swift`（笔记底部「来路」：源随记 + `[[ ]]` 反向链接 + 提及这篇的随记）
+- **`scripts/`**：`verify.sh`（4 步回归门禁：核心单测 → `harness-mcp` 编译 → MCP stdio 冒烟 → App Debug 构建）、`install_app.sh`（编译 Release 版 App 与内置 `harness-mcp` 并安装到 `/Applications`）
 
 ---
 

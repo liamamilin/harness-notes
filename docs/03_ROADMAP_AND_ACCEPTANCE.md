@@ -1,6 +1,6 @@
 # 03. 分阶段研发路线图、缺陷清零台账与验收标准
 
-> **可验证基准日期**：2026-12-05（`HarnessCore` 单测 **18/18 全部通过**，`HarnessNotes.app` 与 `harness-mcp` Debug 构建 **BUILD SUCCEEDED**）。
+> **可验证基准日期**：2026-12-07（`./scripts/verify.sh` 4 步全绿：`HarnessCore` 单测 **44/44 全部通过**（`HarnessCoreTests` 23 + `WorkspaceStateRegressionTests` 21）、`harness-mcp` 构建与 MCP stdio 冒烟通过、`HarnessNotes.app` Debug 构建 **BUILD SUCCEEDED**）。
 
 ---
 
@@ -13,6 +13,8 @@
 - **Milestone 4.5（深度写作体验 Phase A/B + OpenCode Go + 15 工具 Harness Agent + 问问 Gemini 侧边栏 + 行内幽灵字补全）**：✅ 已完成
 - **术语收束与文档治理**：✅ 已完成（[04_TERMINOLOGY_GUIDE.md](./04_TERMINOLOGY_GUIDE.md)、[README.md](../README.md)、旧 v1 蓝图已归档至 [docs/archive/ARCHIVE_INDEX.md](./archive/ARCHIVE_INDEX.md)）
 - **Milestone 5（本地 MCP Server、零 Token 相关旧记录轻提示、补全实测仪与隐式偏好演化、Apple Shortcuts 外部捕捉）**：✅ 核心已完成（剩余可选：语音速记转写 / MLX Swift）
+- **Milestone 5.5（写作精修增量：外部 `.md` 原位编辑、编辑/分屏/阅读三态、文字来源标注、剪贴板结构化摘录、行级与表格快捷编辑）**：✅ 已完成
+- **工程治理（`AppState` / `MarkdownEditorView` 按职责拆分、`HarnessCore/Workspace` 状态机下沉、21 条 P0 回归单测、`scripts/verify.sh` 回归门禁）**：✅ 已完成
 
 ### 已清零的历史缺陷台账
 
@@ -75,3 +77,17 @@
 - [x] **补全实测观测仪与隐式偏好演化**：记录最近 30 次补全耗时/缓存命中率/估算 Token（设置页可横向对比）；「AI 偏好」页自动从拒绝修改建议与高频视图调整中提炼规则建议，一键采纳写入 `constitution.yaml`。
 - [x] **外部捕捉入口**：原生 `AppIntents` 注册「存入 HarnessNotes 随记」「搜索 HarnessNotes 知识库」至 Apple Shortcuts 与 Spotlight；菜单栏与 `⌥⇧⌘V` 支持一键剪贴板存随记。
 - [ ] **语音速记转写与 MLX Swift 纯本地端侧推理**（低优先级，按需开启）。
+
+### Milestone 5.5：写作精修增量 ✅
+- [x] **外部 `.md` 原位编辑**：`⌘O` / Finder「打开方式」/ `open -a HarnessNotes` 打开任意本地 Markdown，复用主窗口以「外部文件（原位编辑）」标签打开，停顿 600ms 自动写回原路径（`⌘S` 立即保存），不在 `anchors/` 生成副本；同一文件重复打开复用标签。
+- [x] **编辑 / 分屏 / 阅读三态**：外部文件顶栏三态切换，渲染区可勾选待办复选框与一键复制代码块；受保护笔记提供「阅读」开关与「分屏渲染预览（含 Mermaid 图表）」。
+- [x] **文字来源标注（作者归属追踪）**：[TextAuthorshipTracker.swift](../Packages/HarnessCore/Sources/HarnessCore/Engine/TextAuthorshipTracker.swift) 会话级记录 AI 生成与粘贴文字区间（紫色 / 青色细下划线），`Aa` 浮窗开关并统计字数，不写入 `.md`。
+- [x] **剪贴板结构化摘录**：[ClipboardClippingFormatter.swift](../Packages/HarnessCore/Sources/HarnessCore/Engine/ClipboardClippingFormatter.swift) 在 `⌥⇧⌘V` 剪贴板含网页 URL 时整理为「标题、链接、日期、引用原文」固定形状随记。
+- [x] **行级与表格快捷编辑**：`⌥↑` / `⌥↓` 移动行、`⌘⇧D` 复制行、括号引号自动成对与成对删除；表格 `Tab` / `⇧Tab` 跳格、行尾 `↩` 新增同列数空行。
+- [x] **来路与双链增强**：[WikiLinkParser.swift](../Packages/HarnessCore/Sources/HarnessCore/Engine/WikiLinkParser.swift) 支持 `[[标题|显示名]]` / `[[标题#小节]]`；受保护笔记底部「来路」汇总源随记、`[[ ]]` 反向链接与提及它的随记。
+
+### 工程治理：模块化拆分与回归门禁 ✅
+- [x] **`AppState` 按领域拆分**（`a597935`）：主文件保留状态声明，行为拆入 [HarnessNotesApp/State/](../HarnessNotesApp/State/) 7 个 `AppState+*.swift` 扩展（Bootstrap / Navigation / Bookmarks / Completion / AIAndTools / HarnessTools / AnchorsAndGardening），零行为变更。
+- [x] **`MarkdownEditorView` 按职责拆分**（`3ea0ba8`）：`HarnessTextView` 本体、输入快捷键、编辑与 IO、Representable 协调器拆入 [HarnessNotesApp/AppKit/Editor/](../HarnessNotesApp/AppKit/Editor/) 4 个文件，零行为变更。
+- [x] **工作区状态机下沉与 P0 回归**（`ed1c19e`）：标签页（`WorkspaceTabState`）、保存票据（`DocumentSaveLedger`）、流式请求代际门控（`StreamingRequestGate`）、外部文件模型（`ExternalMarkdownFile`）下沉至 [HarnessCore/Workspace/](../Packages/HarnessCore/Sources/HarnessCore/Workspace/)；新增 [WorkspaceStateRegressionTests.swift](../Packages/HarnessCore/Tests/HarnessCoreTests/WorkspaceStateRegressionTests.swift) 21 条 Swift Testing 回归（覆盖 QA 清单 T4-03/T4-06、T6-02/T6-03、T8-01、T8-05），并加固 AI 请求与保存竞态。
+- [x] **[scripts/verify.sh](../scripts/verify.sh) 回归门禁**：顺序执行 `HarnessCore` 单测 → `harness-mcp` 构建 → MCP stdio 冒烟（`initialize` + `tools/list` 断言 6 项工具）→ `xcodebuild` Debug 构建；任一步失败即非零退出，作为每次改动的合并前门禁。
