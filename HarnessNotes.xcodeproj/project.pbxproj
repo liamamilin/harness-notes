@@ -37,6 +37,9 @@
 		AA01001E2D00000100000001 /* HarnessTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA02001F2D00000100000001 /* HarnessTextView.swift */; };
 		AA01001F2D00000100000001 /* HarnessTextView+Input.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200202D00000100000001 /* HarnessTextView+Input.swift */; };
 		AA0100202D00000100000001 /* HarnessTextView+EditingAndIO.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200212D00000100000001 /* HarnessTextView+EditingAndIO.swift */; };
+		AA0100212D00000100000001 /* NimbalystHunkInlineBlock.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200222D00000100000001 /* NimbalystHunkInlineBlock.swift */; };
+		AA0100222D00000100000001 /* AnchorHistorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200232D00000100000001 /* AnchorHistorySheet.swift */; };
+		AA0100232D00000100000001 /* AnchorProvenanceFooter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200242D00000100000001 /* AnchorProvenanceFooter.swift */; };
 		AA01000B2D00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA02000B2D00000100000001 /* Assets.xcassets */; };
 		AA01000C2D00000100000001 /* HarnessCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA0900012D00000100000001 /* HarnessCore */; };
 /* End PBXBuildFile section */
@@ -73,6 +76,9 @@
 		AA02001F2D00000100000001 /* HarnessTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessTextView.swift; sourceTree = "<group>"; };
 		AA0200202D00000100000001 /* HarnessTextView+Input.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HarnessTextView+Input.swift"; sourceTree = "<group>"; };
 		AA0200212D00000100000001 /* HarnessTextView+EditingAndIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HarnessTextView+EditingAndIO.swift"; sourceTree = "<group>"; };
+		AA0200222D00000100000001 /* NimbalystHunkInlineBlock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NimbalystHunkInlineBlock.swift; sourceTree = "<group>"; };
+		AA0200232D00000100000001 /* AnchorHistorySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnchorHistorySheet.swift; sourceTree = "<group>"; };
+		AA0200242D00000100000001 /* AnchorProvenanceFooter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnchorProvenanceFooter.swift; sourceTree = "<group>"; };
 		AA02000B2D00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA02000C2D00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA02000D2D00000100000001 /* HarnessNotes.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = HarnessNotes.entitlements; sourceTree = "<group>"; };
@@ -166,8 +172,19 @@
 				AA0200132D00000100000001 /* GardeningHubView.swift */,
 				AA0200152D00000100000001 /* MermaidDiagramView.swift */,
 				AA0200162D00000100000001 /* EditorOverlays.swift */,
+				AA0400072D00000100000001 /* Anchor */,
 			);
 			path = Views;
+			sourceTree = "<group>";
+		};
+		AA0400072D00000100000001 /* Anchor */ = {
+			isa = PBXGroup;
+			children = (
+				AA0200222D00000100000001 /* NimbalystHunkInlineBlock.swift */,
+				AA0200232D00000100000001 /* AnchorHistorySheet.swift */,
+				AA0200242D00000100000001 /* AnchorProvenanceFooter.swift */,
+			);
+			path = Anchor;
 			sourceTree = "<group>";
 		};
 		AA0400042D00000100000001 /* Products */ = {
@@ -273,6 +290,9 @@
 				AA0100062D00000100000001 /* StreamComposerView.swift in Sources */,
 				AA0100072D00000100000001 /* DynamicViewCanvas.swift in Sources */,
 				AA0100082D00000100000001 /* AnchorReviewView.swift in Sources */,
+				AA0100212D00000100000001 /* NimbalystHunkInlineBlock.swift in Sources */,
+				AA0100222D00000100000001 /* AnchorHistorySheet.swift in Sources */,
+				AA0100232D00000100000001 /* AnchorProvenanceFooter.swift in Sources */,
 				AA0100092D00000100000001 /* PolicyConstitutionView.swift in Sources */,
 				AA01000A2D00000100000001 /* SettingsView.swift in Sources */,
 				AA01000D2D00000100000001 /* AISidePanelView.swift in Sources */,

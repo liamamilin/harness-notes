@@ -5,12 +5,31 @@ set -euo pipefail
 # - 编译 Release 版 HarnessNotes.app（内含原生 AppIcon）
 # - 同步编译 Release 版 harness-mcp 并内置到 App 包内
 # - 安装到 /Applications/HarnessNotes.app 并刷新 LaunchServices 图标缓存
+# - 默认先执行 scripts/verify.sh 回归门禁；传入 --skip-verify 可跳过（快速复装）
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DERIVED_DATA="${DERIVED_DATA:-/tmp/HarnessNotesReleaseDerivedData}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 DEST_APP="${INSTALL_DIR}/HarnessNotes.app"
+
+SKIP_VERIFY=0
+for arg in "$@"; do
+  case "${arg}" in
+    --skip-verify) SKIP_VERIFY=1 ;;
+    *)
+      echo "错误：未知参数 ${arg}（仅支持 --skip-verify）" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "${SKIP_VERIFY}" -eq 1 ]]; then
+  echo "==> [0/4] 已跳过验证门禁（--skip-verify）"
+else
+  echo "==> [0/4] 运行验证门禁 scripts/verify.sh ..."
+  "${REPO_ROOT}/scripts/verify.sh"
+fi
 
 echo "==> [1/4] 编译 Release 版 HarnessNotes.app ..."
 xcodebuild \
@@ -34,11 +53,14 @@ swift build \
   -c release \
   --product harness-mcp
 
-MCP_BIN="${REPO_ROOT}/Packages/HarnessCore/.build/release/harness-mcp"
-if [[ -f "${MCP_BIN}" ]]; then
-  cp -f "${MCP_BIN}" "${BUILT_APP}/Contents/MacOS/harness-mcp"
-  chmod +x "${BUILT_APP}/Contents/MacOS/harness-mcp"
+MCP_BIN_DIR="$(swift build --package-path "${REPO_ROOT}/Packages/HarnessCore" -c release --show-bin-path)"
+MCP_BIN="${MCP_BIN_DIR}/harness-mcp"
+if [[ ! -f "${MCP_BIN}" || ! -x "${MCP_BIN}" ]]; then
+  echo "错误：未找到可执行的 harness-mcp 构建产物 ${MCP_BIN}" >&2
+  exit 1
 fi
+cp -f "${MCP_BIN}" "${BUILT_APP}/Contents/MacOS/harness-mcp"
+chmod +x "${BUILT_APP}/Contents/MacOS/harness-mcp"
 
 echo "==> [3/4] 安装到 ${DEST_APP} ..."
 killall HarnessNotes 2>/dev/null || true
