@@ -6,34 +6,48 @@ import Observation
 extension AppState {
     // MARK: - 浏览器标签页导航
 
-    func selectTab(_ id: UUID, recordHistory: Bool = true) {
-        guard tabs.contains(where: { $0.id == id }) else { return }
-        if activeTabID != id {
+    /// 以 `WorkspaceTabState` 执行一次标签状态迁移并写回各可观察属性；激活标签变化时重置写作期轻提示状态
+    @discardableResult
+    func mutateTabState<Result>(_ body: (inout WorkspaceTabState<BrowserTab>) -> Result) -> Result {
+        var state = WorkspaceTabState(
+            tabs: tabs,
+            activeTabID: activeTabID,
+            history: tabHistory,
+            historyCursor: historyCursor,
+            recentlyClosed: recentlyClosedTabs
+        )
+        let result = body(&state)
+        if state.activeTabID != activeTabID {
             ambientRecallTask?.cancel()
             ambientRelatedNotes = []
             isInlineGhostCompletionActive = false
             isAmbientRelatedPopoverOpen = false
             ambientRecallClaimedCurrentPause = false
         }
-        activeTabID = id
-        if recordHistory {
-            if historyCursor < tabHistory.count - 1 {
-                tabHistory = Array(tabHistory.prefix(historyCursor + 1))
-            }
-            if tabHistory.last != id {
-                tabHistory.append(id)
-                historyCursor = tabHistory.count - 1
-            }
-        }
+        if state.tabs != tabs { tabs = state.tabs }
+        if state.activeTabID != activeTabID { activeTabID = state.activeTabID }
+        if state.history != tabHistory { tabHistory = state.history }
+        if state.historyCursor != historyCursor { historyCursor = state.historyCursor }
+        if state.recentlyClosed != recentlyClosedTabs { recentlyClosedTabs = state.recentlyClosed }
+        return result
+    }
+
+    func selectTab(_ id: UUID, recordHistory: Bool = true) {
+        guard mutateTabState({ $0.select(id, recordHistory: recordHistory) }) else { return }
+        persistWorkspaceTabs()
+    }
+
+    /// 打开标签：锚点、外部文件、随记等同类标签已存在时复用并激活，写作纸张每次新建
+    func openOrReuseTab(_ tab: BrowserTab) {
+        mutateTabState { $0.open(tab) }
         persistWorkspaceTabs()
     }
 
     /// 每次点击 `+` 或 `⌘T` 均开启一张全新的独立写作纸张
     func openNewStreamTab() {
         let tab = BrowserTab(kind: .write, title: "写作")
-        tabs.append(tab)
         draftsByTabID[tab.id] = ""
-        selectTab(tab.id)
+        openOrReuseTab(tab)
     }
 
     func openRawArchiveTab(focusingEntryID: UUID? = nil, entry: RawEntry? = nil) {
@@ -52,13 +66,7 @@ extension AppState {
             focusedRawEntryID = targetID
             focusedRawEntryNonce &+= 1
         }
-        if let existing = tabs.first(where: { $0.kind == .rawArchive }) {
-            selectTab(existing.id)
-            return
-        }
-        let tab = BrowserTab(kind: .rawArchive, title: "随记")
-        tabs.append(tab)
-        selectTab(tab.id)
+        openOrReuseTab(BrowserTab(kind: .rawArchive, title: "随记"))
     }
 
     /// 统一剪贴板存入随记入口（主菜单与菜单栏共用）：
@@ -123,43 +131,19 @@ extension AppState {
     }
 
     func openAnchorTab(_ anchor: AnchorDocument) {
-        if let existing = tabs.first(where: { $0.kind == .anchor(anchor.id) }) {
-            selectTab(existing.id)
-            return
-        }
-        let tab = BrowserTab(kind: .anchor(anchor.id), title: anchor.title)
-        tabs.append(tab)
-        selectTab(tab.id)
+        openOrReuseTab(BrowserTab(kind: .anchor(anchor.id), title: anchor.title))
     }
 
     func openDynamicViewTab(_ view: ViewIntent) {
-        if let existing = tabs.first(where: { $0.kind == .dynamicView(view.id) }) {
-            selectTab(existing.id)
-            return
-        }
-        let tab = BrowserTab(kind: .dynamicView(view.id), title: view.query)
-        tabs.append(tab)
-        selectTab(tab.id)
+        openOrReuseTab(BrowserTab(kind: .dynamicView(view.id), title: view.query))
     }
 
     func openPolicyTab() {
-        if let existing = tabs.first(where: { $0.kind == .policy }) {
-            selectTab(existing.id)
-            return
-        }
-        let tab = BrowserTab(kind: .policy, title: "AI 偏好")
-        tabs.append(tab)
-        selectTab(tab.id)
+        openOrReuseTab(BrowserTab(kind: .policy, title: "AI 偏好"))
     }
 
     func openBookmarksManagerTab() {
-        if let existing = tabs.first(where: { $0.kind == .bookmarksManager }) {
-            selectTab(existing.id)
-            return
-        }
-        let tab = BrowserTab(kind: .bookmarksManager, title: "书签管理")
-        tabs.append(tab)
-        selectTab(tab.id)
+        openOrReuseTab(BrowserTab(kind: .bookmarksManager, title: "书签管理"))
     }
 
     func openGardeningHubTab(focusingTopicID: UUID? = nil) {
@@ -167,13 +151,7 @@ extension AppState {
             focusedTopicClusterID = topicID
             focusedTopicClusterNonce &+= 1
         }
-        if let existing = tabs.first(where: { $0.kind == .gardeningHub }) {
-            selectTab(existing.id)
-            return
-        }
-        let tab = BrowserTab(kind: .gardeningHub, title: "AI 整理")
-        tabs.append(tab)
-        selectTab(tab.id)
+        openOrReuseTab(BrowserTab(kind: .gardeningHub, title: "AI 整理"))
     }
 
     // MARK: - 原位打开外部 Markdown 文件（不复制进 Vault，直接读写原路径）
@@ -193,20 +171,12 @@ extension AppState {
     }
 
     func openExternalMarkdownFile(at url: URL) {
-        let standardized = url.standardizedFileURL
-        guard standardized.isFileURL else { return }
+        guard let standardized = ExternalMarkdownFile.canonicalFileURL(for: url) else { return }
         let path = standardized.path
         do {
-            let content = try String(contentsOf: standardized, encoding: .utf8)
+            let content = try ExternalMarkdownFile.read(at: standardized)
             externalFileContents[path] = content
-            if let existing = tabs.first(where: { $0.kind == .externalFile(path) }) {
-                selectTab(existing.id)
-                return
-            }
-            let title = standardized.lastPathComponent
-            let tab = BrowserTab(kind: .externalFile(path), title: title)
-            tabs.append(tab)
-            selectTab(tab.id)
+            openOrReuseTab(BrowserTab(kind: .externalFile(path), title: standardized.lastPathComponent))
         } catch {
             lastErrorMessage = "无法打开外部文件「\(standardized.lastPathComponent)」：\(error.localizedDescription)"
         }
@@ -216,54 +186,44 @@ extension AppState {
     func saveExternalFile(path: String, content: String, isAutoSave: Bool = false) -> Bool {
         let url = URL(fileURLWithPath: path)
         do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            try ExternalMarkdownFile.write(content, to: url)
             externalFileContents[path] = content
-            if dirtyExternalDrafts[path] == content {
-                dirtyExternalDrafts.removeValue(forKey: path)
-            }
+            externalDraftLedger.clearDraft(for: path, ifMatching: content)
             if !isAutoSave {
                 showToast("已保存到原文件：\(url.lastPathComponent)")
             }
             return true
         } catch {
-            dirtyExternalDrafts[path] = content
+            externalDraftLedger.markDirty(content, for: path)
             lastErrorMessage = "保存外部文件失败：\(error.localizedDescription)"
             return false
         }
     }
 
     func noteExternalDraft(path: String, content: String) {
-        if externalFileContents[path] == content {
-            dirtyExternalDrafts.removeValue(forKey: path)
-        } else {
-            dirtyExternalDrafts[path] = content
-        }
+        externalDraftLedger.noteDraft(content, for: path, persisted: externalFileContents[path])
     }
 
     func pendingExternalDraft(path: String) -> String? {
-        dirtyExternalDrafts[path]
+        externalDraftLedger.pendingDraft(for: path)
     }
 
     func noteAnchorDraft(anchorID: UUID, content: String) {
-        if anchorContents[anchorID] == content {
-            dirtyAnchorDrafts.removeValue(forKey: anchorID)
-        } else {
-            dirtyAnchorDrafts[anchorID] = content
-        }
+        anchorSaveLedger.noteDraft(content, for: anchorID, persisted: anchorContents[anchorID])
     }
 
     func pendingAnchorDraft(anchorID: UUID) -> String? {
-        dirtyAnchorDrafts[anchorID]
+        anchorSaveLedger.pendingDraft(for: anchorID)
     }
 
     /// 退出前调用：等笔记和外部文件写完，再结束进程。
     func flushAllDirtyDocuments() async {
         flushDraftsAndTabsImmediately()
-        let anchors = dirtyAnchorDrafts
+        let anchors = anchorSaveLedger.pendingDrafts
         for (id, content) in anchors {
             _ = await saveAnchorEdit(anchorID: id, newContent: content, isAutoSave: true)
         }
-        let files = dirtyExternalDrafts
+        let files = externalDraftLedger.pendingDrafts
         for (path, content) in files {
             _ = saveExternalFile(path: path, content: content, isAutoSave: true)
         }
@@ -272,9 +232,9 @@ extension AppState {
     func reloadExternalFile(path: String) {
         let url = URL(fileURLWithPath: path)
         do {
-            let content = try String(contentsOf: url, encoding: .utf8)
+            let content = try ExternalMarkdownFile.read(at: url)
             externalFileContents[path] = content
-            dirtyExternalDrafts.removeValue(forKey: path)
+            externalDraftLedger.discardDraft(for: path)
             showToast("已从磁盘重新加载 \(url.lastPathComponent)")
         } catch {
             lastErrorMessage = "重新加载失败：\(error.localizedDescription)"
@@ -286,21 +246,12 @@ extension AppState {
     }
 
     func closeTab(_ id: UUID) {
-        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        let removedTab = tabs.remove(at: idx)
-        let removedDraft = draftsByTabID.removeValue(forKey: id)
-        recentlyClosedTabs.append((tab: removedTab, draft: removedDraft))
-        if recentlyClosedTabs.count > 10 {
-            recentlyClosedTabs.removeFirst(recentlyClosedTabs.count - 10)
-        }
+        let removedDraft = draftsByTabID[id]
+        guard mutateTabState({ $0.close(id, draft: removedDraft) }) else { return }
+        draftsByTabID.removeValue(forKey: id)
         referencedTabIDs.remove(id)
         scheduleDraftAutoSave()
-        if activeTabID == id {
-            let nextIdx = max(0, idx - 1)
-            selectTab(tabs[nextIdx].id, recordHistory: false)
-        } else {
-            persistWorkspaceTabs()
-        }
+        persistWorkspaceTabs()
     }
 
     var canReopenClosedTab: Bool {
@@ -308,62 +259,42 @@ extension AppState {
     }
 
     func reopenLastClosedTab() {
-        guard let last = recentlyClosedTabs.popLast() else { return }
-        if let existing = tabs.first(where: { $0.kind == last.tab.kind && last.tab.kind != .write }) {
-            selectTab(existing.id)
-            return
-        }
-        tabs.append(last.tab)
-        if let draft = last.draft, !draft.isEmpty {
-            draftsByTabID[last.tab.id] = draft
+        guard let outcome = mutateTabState({ $0.reopenLastClosed() }) else { return }
+        if case .restored(let record) = outcome, let draft = record.draft, !draft.isEmpty {
+            draftsByTabID[record.tab.id] = draft
             scheduleDraftAutoSave()
         }
-        selectTab(last.tab.id)
+        persistWorkspaceTabs()
     }
 
     func closeOtherTabs(keeping id: UUID) {
-        guard tabs.count > 1, let target = tabs.first(where: { $0.id == id }) else { return }
-        for tab in tabs where tab.id != id {
-            let draft = draftsByTabID.removeValue(forKey: tab.id)
-            recentlyClosedTabs.append((tab: tab, draft: draft))
+        let drafts = draftsByTabID
+        guard let closed = mutateTabState({ $0.closeOthers(keeping: id, draftFor: { drafts[$0] }) }) else { return }
+        for tab in closed {
+            draftsByTabID.removeValue(forKey: tab.id)
             referencedTabIDs.remove(tab.id)
         }
-        if recentlyClosedTabs.count > 10 {
-            recentlyClosedTabs.removeFirst(recentlyClosedTabs.count - 10)
-        }
-        tabs = [target]
         scheduleDraftAutoSave()
-        selectTab(target.id, recordHistory: false)
+        persistWorkspaceTabs()
     }
 
     /// Chrome 级 `⌘1`–`⌘9` 快捷切标签（`⌘9` 固定切至最后一个标签）
     func selectTabAtShortcutIndex(_ oneBasedIndex: Int) {
-        guard !tabs.isEmpty else { return }
-        if oneBasedIndex == 9 {
-            if let last = tabs.last { selectTab(last.id) }
-            return
-        }
-        let idx = oneBasedIndex - 1
-        if tabs.indices.contains(idx) {
-            selectTab(tabs[idx].id)
+        let state = WorkspaceTabState(tabs: tabs, activeTabID: activeTabID, history: tabHistory, historyCursor: historyCursor)
+        if let id = state.tabID(atShortcutIndex: oneBasedIndex) {
+            selectTab(id)
         }
     }
 
     func goBack() {
-        guard canGoBack else { return }
-        historyCursor -= 1
-        let target = tabHistory[historyCursor]
-        if tabs.contains(where: { $0.id == target }) {
-            selectTab(target, recordHistory: false)
+        if mutateTabState({ $0.goBack() }) {
+            persistWorkspaceTabs()
         }
     }
 
     func goForward() {
-        guard canGoForward else { return }
-        historyCursor += 1
-        let target = tabHistory[historyCursor]
-        if tabs.contains(where: { $0.id == target }) {
-            selectTab(target, recordHistory: false)
+        if mutateTabState({ $0.goForward() }) {
+            persistWorkspaceTabs()
         }
     }
 

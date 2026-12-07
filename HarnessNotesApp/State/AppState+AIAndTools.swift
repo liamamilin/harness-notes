@@ -278,6 +278,7 @@ extension AppState {
 
     func stopSidePanelGeneration() {
         guard isSidePanelBusy || sidePanelRequestTask != nil else { return }
+        sidePanelRequestGate.invalidate()
         sidePanelRequestTask?.cancel()
         sidePanelRequestTask = nil
         isSidePanelBusy = false
@@ -311,6 +312,8 @@ extension AppState {
         guard !isSidePanelBusy else { return }
         let prompt = sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        // 停止或切换会话后，旧请求的迟到 chunk / 工具回调 / 错误都以此令牌校验并丢弃
+        guard let requestToken = sidePanelRequestGate.begin() else { return }
         lastSidePanelPrompt = prompt
         sidePanelInput = ""
         sidePanelSection = .chat
@@ -327,7 +330,11 @@ extension AppState {
         sidePanelMessages.append(AISidePanelMessage(sender: .user, text: displayText))
 
         isSidePanelBusy = true
-        defer { isSidePanelBusy = false }
+        defer {
+            if sidePanelRequestGate.finish(requestToken) {
+                isSidePanelBusy = false
+            }
+        }
 
         let provider = routerConfig.makeLLMProvider(for: routerConfig.reasoningRoute)
         let embedder = routerConfig.makeEmbeddingProvider()
@@ -388,11 +395,16 @@ extension AppState {
                     guard let self else {
                         return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "应用上下文不可用", output: "")
                     }
+                    let isCurrentRequest = await MainActor.run { self.sidePanelRequestGate.isCurrent(requestToken) }
+                    guard isCurrentRequest else {
+                        return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "请求已停止", output: "")
+                    }
                     return await self.executeHarnessTool(call)
                 },
                 onToolExecuted: { [weak self] trace in
                     await MainActor.run {
                         guard let self,
+                              self.sidePanelRequestGate.isCurrent(requestToken),
                               let idx = self.sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) else { return }
                         self.sidePanelMessages[idx].toolTraces.append(trace)
                     }
@@ -400,12 +412,14 @@ extension AppState {
                 onStreamingAnswerDelta: { [weak self] delta in
                     await MainActor.run {
                         guard let self,
+                              self.sidePanelRequestGate.isCurrent(requestToken),
                               let idx = self.sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) else { return }
                         self.sidePanelMessages[idx].text.append(delta)
                     }
                 }
             )
 
+            guard sidePanelRequestGate.isCurrent(requestToken) else { return }
             if let idx = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) {
                 let trimmed = result.finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty && result.toolTraces.isEmpty {
@@ -421,12 +435,14 @@ extension AppState {
             }
             persistCurrentChatSession()
         } catch is CancellationError {
+            guard sidePanelRequestGate.isCurrent(requestToken) else { return }
             if let idx = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }),
                sidePanelMessages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 sidePanelMessages[idx].text = "（已停止生成）"
             }
             persistCurrentChatSession()
         } catch {
+            guard sidePanelRequestGate.isCurrent(requestToken) else { return }
             if let idx = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) {
                 sidePanelMessages[idx].text = "执行失败：\(error.localizedDescription)"
             }

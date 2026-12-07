@@ -41,6 +41,10 @@ struct BrowserTab: Identifiable, Hashable, Codable {
     }
 }
 
+extension BrowserTab: WorkspaceTabItem {
+    var allowsDuplicateKind: Bool { kind == .write }
+}
+
 struct AISidePanelMessage: Identifiable, Hashable, Codable {
     enum Sender: String, Hashable, Codable {
         case user
@@ -526,8 +530,9 @@ final class AppState {
     @ObservationIgnored var cachedKnownVaultTags: [String] = []
     @ObservationIgnored var commandPaletteSearchTask: Task<Void, Never>?
     @ObservationIgnored var sidePanelRequestTask: Task<Void, Never>?
+    @ObservationIgnored var sidePanelRequestGate = StreamingRequestGate()
     @ObservationIgnored var lastSidePanelPrompt: String = ""
-    var recentlyClosedTabs: [(tab: BrowserTab, draft: String?)] = []
+    var recentlyClosedTabs: [ClosedTabRecord<BrowserTab>] = []
 
     // MARK: - 动态视图
     var selectedLayoutHint: LayoutHint = .outline
@@ -541,8 +546,8 @@ final class AppState {
     var anchorContents: [UUID: String] = [:]
     var externalFileContents: [String: String] = [:]
     /// 尚未成功落盘的笔记草稿。退出和重新打开标签时以这里为准，避免用旧内存覆盖新输入。
-    var dirtyAnchorDrafts: [UUID: String] = [:]
-    var dirtyExternalDrafts: [String: String] = [:]
+    var anchorSaveLedger = DocumentSaveLedger<UUID>()
+    var externalDraftLedger = DocumentSaveLedger<String>()
     var proposals: [ChangeProposal] = []
 
     // MARK: - 个人认知宪法 & 后台园艺 (GardeningActor)

@@ -137,12 +137,11 @@ extension AppState {
     func saveAnchorEdit(anchorID: UUID, newContent: String, isAutoSave: Bool = false) async -> Bool {
         guard let anchorStore else { return false }
         if isAutoSave && anchorContents[anchorID] == newContent {
-            if dirtyAnchorDrafts[anchorID] == newContent {
-                dirtyAnchorDrafts.removeValue(forKey: anchorID)
-            }
+            anchorSaveLedger.clearDraft(for: anchorID, ifMatching: newContent)
             return true
         }
         noteAnchorDraft(anchorID: anchorID, content: newContent)
+        let ticket = anchorSaveLedger.beginSave(newContent, for: anchorID)
 
         // 自动保存默认不频繁产生快照（每 5 分钟最多留 1 份），手动 ⌘S 每次均留档
         let shouldSnapshot: Bool
@@ -156,21 +155,23 @@ extension AppState {
         lastInternalWriteAt = Date()
         do {
             let updated = try await anchorStore.saveUserEdit(
-                anchorID: anchorID,
-                newContent: newContent,
+                anchorID: ticket.documentID,
+                newContent: ticket.content,
                 syncTitleFromHeading: true,
                 snapshotReason: isAutoSave ? "自动保存快照" : "手动保存前",
                 recordSnapshot: shouldSnapshot
             )
-            anchorContents[anchorID] = newContent
-            if dirtyAnchorDrafts[anchorID] == newContent {
-                dirtyAnchorDrafts.removeValue(forKey: anchorID)
+            let isLatestSave = anchorSaveLedger.completeSave(ticket)
+            if isLatestSave {
+                anchorContents[anchorID] = newContent
             }
             if shouldSnapshot && isAutoSave {
                 lastAutoSnapshotAtByAnchor[anchorID] = Date()
             }
             anchors = try await anchorStore.listAnchors()
-            syncAnchorTitleEverywhere(anchorID: anchorID, title: updated.title)
+            if isLatestSave {
+                syncAnchorTitleEverywhere(anchorID: anchorID, title: updated.title)
+            }
             if !isAutoSave {
                 showToast("笔记已保存")
             }
