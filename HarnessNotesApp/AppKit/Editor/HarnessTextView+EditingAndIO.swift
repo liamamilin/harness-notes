@@ -122,6 +122,14 @@ extension HarnessTextView {
     // MARK: - 鼠标交互（点击勾选待办 + ⌘点击打开链接 / 双向引用）
 
     override func mouseDown(with event: NSEvent) {
+        if !isEditable,
+           event.clickCount == 2,
+           !event.modifierFlags.contains(.command),
+           let onReadOnlyDoubleClick {
+            onReadOnlyDoubleClick()
+            return
+        }
+
         let pointInView = convert(event.locationInWindow, from: nil)
         let pointInContainer = NSPoint(
             x: pointInView.x - textContainerOrigin.x,

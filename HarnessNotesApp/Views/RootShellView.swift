@@ -1200,6 +1200,7 @@ private struct ExternalFileEditorView: View {
     @State private var selectedCharCount: Int = 0
     @State private var showAppearancePopover: Bool = false
     @State private var viewMode: ViewMode = .edit
+    @State private var previewViewportHeight: CGFloat = 0
 
     private enum SaveState {
         case saved, dirty, saving
@@ -1399,6 +1400,18 @@ private struct ExternalFileEditorView: View {
             .padding(.vertical, 28)
             .frame(maxWidth: 880, alignment: .leading)
             .frame(maxWidth: .infinity)
+            .frame(minHeight: previewViewportHeight, alignment: .top)
+            .contentShape(Rectangle())
+            // 正文行单击原地编辑、表格单元格单击直编由子视图优先响应；这里只接住空白纸面（页边与文末）的双击
+            .onTapGesture(count: 2) {
+                guard viewMode == .read else { return }
+                viewMode = .edit
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { height in
+            previewViewportHeight = height
         }
         .background(HarnessTheme.paperBackground)
     }

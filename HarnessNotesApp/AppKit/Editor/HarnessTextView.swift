@@ -15,6 +15,7 @@ final class HarnessTextView: NSTextView {
     var onCommandEnter: (() -> Void)?
     var onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)?
     var onOpenWikiLink: ((String) -> Void)?
+    var onReadOnlyDoubleClick: (() -> Void)?
     var isFloatingPickerActive: Bool = false
     var onPickerNavigate: ((Int) -> Void)?
     var onPickerCommit: (() -> Void)?

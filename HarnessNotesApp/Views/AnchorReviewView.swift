@@ -442,6 +442,12 @@ struct AnchorReviewView: View {
                 onOpenWikiLink: { title in
                     appState.openWikiLink(title: title)
                 },
+                onReadOnlyDoubleClick: {
+                    guard isReadingMode else { return }
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isReadingMode = false
+                    }
+                },
                 onCloseOutline: {
                     appState.updateEditorPrefs { $0.showOutline = false }
                 },

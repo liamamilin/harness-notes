@@ -55,6 +55,8 @@ struct MarkdownEditorView: View {
     var onSelectionAIAction: ((String, SelectionAIAction) -> Void)? = nil
     var onSelectionStatsChange: ((Int) -> Void)? = nil
     var onOpenWikiLink: ((String) -> Void)? = nil
+    /// 只读（`isEditable == false`）时双击正文的回调；为 nil 时保持 NSTextView 原生双击选词
+    var onReadOnlyDoubleClick: (() -> Void)? = nil
     var onCloseOutline: (() -> Void)? = nil
     var onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool, _ onPartial: @escaping @MainActor (String) -> Void) async -> String?)? = nil
     var authorshipTracker: TextAuthorshipTracker = TextAuthorshipTracker()
@@ -159,6 +161,7 @@ struct MarkdownEditorView: View {
                             onCommandEnter: onCommandEnter,
                             onImageDataReceived: onImageDataReceived,
                             onOpenWikiLink: onOpenWikiLink,
+                            onReadOnlyDoubleClick: onReadOnlyDoubleClick,
                             onRequestInlineCompletion: onRequestInlineCompletion,
                             onSlashStateChange: { newState in
                                 if newState?.query != slashState?.query {
@@ -363,6 +366,7 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
     let onCommandEnter: (() -> Void)?
     let onImageDataReceived: (@MainActor (Data, String, @escaping @MainActor (String) -> Void) -> Void)?
     let onOpenWikiLink: ((String) -> Void)?
+    let onReadOnlyDoubleClick: (() -> Void)?
     let onRequestInlineCompletion: ((_ prefix: String, _ suffix: String, _ manual: Bool, _ onPartial: @escaping @MainActor (String) -> Void) async -> String?)?
     let onSlashStateChange: (SlashTriggerState?) -> Void
     let onCompletionStateChange: (InlineCompletionState?) -> Void
@@ -614,6 +618,7 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
         textView.onCommandEnter = onCommandEnter
         textView.onImageDataReceived = onImageDataReceived
         textView.onOpenWikiLink = onOpenWikiLink
+        textView.onReadOnlyDoubleClick = onReadOnlyDoubleClick
         textView.isFloatingPickerActive = isFloatingPickerActive
         textView.onPickerNavigate = onPickerNavigate
         textView.onPickerCommit = onPickerCommit
