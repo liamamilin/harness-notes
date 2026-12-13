@@ -4,13 +4,7 @@ import Foundation
 public enum OpenCodeGoKeyResolver {
     public static let defaultEnvFilePaths: [String] = {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return [
-            "\(home)/2026/软件开发/视频workflow/AI_research/Base_CodingCLi/.env",
-            "\(home)/2026/软件开发/视频workflow/autovideo/.env",
-            "\(home)/2026/软件开发/视频workflow/.env",
-            "\(home)/.opencode/.env",
-            "\(home)/.env"
-        ]
+        return ["\(home)/.opencode/.env"]
     }()
 
     public static func resolve(explicitKey: String? = nil, customEnvFile: String? = nil) -> String {
@@ -47,6 +41,11 @@ public enum OpenCodeGoKeyResolver {
         let env = ProcessInfo.processInfo.environment
         if let fromEnv = env["OPENCODE_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEnv.isEmpty {
             return "已读取环境变量 OPENCODE_API_KEY"
+        }
+        if let path = env["OPENCODE_ENV_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let key = readEnvValue(named: "OPENCODE_API_KEY", fromFile: (path as NSString).expandingTildeInPath),
+           !key.isEmpty {
+            return "已读取 OPENCODE_ENV_FILE 指定的 .env"
         }
         for path in defaultEnvFilePaths {
             if let found = readEnvValue(named: "OPENCODE_API_KEY", fromFile: path), !found.isEmpty {

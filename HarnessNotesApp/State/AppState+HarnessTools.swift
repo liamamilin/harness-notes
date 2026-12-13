@@ -10,7 +10,7 @@ extension AppState {
         let result = await performHarnessTool(call)
         let visualTools: Set<String> = [
             "open_anchor", "open_raw_entry", "create_anchor_note",
-            "propose_anchor_edit", "update_current_draft",
+            "update_current_draft",
             "compile_ai_view", "steer_active_view", "run_ai_gardening", "navigate_app"
         ]
         if result.ok && visualTools.contains(call.name) {
@@ -84,7 +84,11 @@ extension AppState {
             let shortTitle = Self.draftTitle(from: entry.content)
             switch mode {
             case "promote_to_anchor":
-                await promoteRawEntryToAnchor(entry)
+                guard await promoteRawEntryToAnchor(entry) else {
+                    return AgentToolExecutionResult(
+                        toolName: call.name, ok: false, summary: "未能将随记转为受保护笔记", output: ""
+                    )
+                }
                 return AgentToolExecutionResult(
                     toolName: call.name,
                     ok: true,
@@ -165,12 +169,14 @@ extension AppState {
             guard !content.isEmpty else {
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "写入内容为空", output: "")
             }
-            await capture(content: content, source: .quickCapture)
+            guard await capture(content: content, source: .quickCapture) else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "随记写入失败", output: "")
+            }
             return AgentToolExecutionResult(
                 toolName: call.name,
                 ok: true,
                 summary: "已写入随记（\(content.count) 字）",
-                output: "已追加至不可变随记并完成语义索引。"
+                output: "已保存到随记。"
             )
 
         case "create_anchor_note":
@@ -180,11 +186,21 @@ extension AppState {
             let markdown = rawContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "# \(title)\n\n"
                 : (rawContent.hasPrefix("# ") ? rawContent : "# \(title)\n\n\(rawContent)")
-            await createNewAnchorDocument(title: title, content: markdown)
-            if let folderName, !folderName.isEmpty,
-               let created = anchors.first(where: { $0.title == title }) {
-                let folderID = await ensureBookmarkFolderID(named: folderName)
-                await upsertBookmark(title: created.title, target: .anchor(created.id), folderID: folderID)
+            let store = anchorStore
+            guard let created = await createNewAnchorDocument(title: title, content: markdown),
+                  self.anchorStore === store else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未能新建笔记", output: "")
+            }
+            if let folderName, !folderName.isEmpty {
+                guard let folderID = await ensureBookmarkFolderID(named: folderName),
+                      self.anchorStore === store,
+                      await upsertBookmark(title: created.title, target: .anchor(created.id), folderID: folderID),
+                      self.anchorStore === store else {
+                    return AgentToolExecutionResult(
+                        toolName: call.name, ok: false, summary: "已创建笔记，收藏失败",
+                        output: "笔记已保存在资料库。"
+                    )
+                }
                 return AgentToolExecutionResult(
                     toolName: call.name,
                     ok: true,
@@ -202,46 +218,20 @@ extension AppState {
         case "propose_anchor_edit":
             let titleQuery = call.string("title") ?? ""
             let instruction = call.string("instruction") ?? ""
-            guard !instruction.isEmpty, let viewCompiler else {
+            guard !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "缺少修改要求", output: "")
             }
             let targetAnchor: AnchorDocument?
             if titleQuery.isEmpty {
-                targetAnchor = activeAnchor ?? anchors.first
+                targetAnchor = shareActiveTabContext ? activeAnchor : nil
             } else {
                 targetAnchor = anchors.first { $0.title.caseInsensitiveCompare(titleQuery) == .orderedSame }
                     ?? anchors.first { $0.title.localizedCaseInsensitiveContains(titleQuery) }
             }
             guard let anchor = targetAnchor else {
-                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未找到目标受保护笔记", output: "")
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未找到要审阅的笔记", output: "")
             }
-            let currentMarkdown = anchorContents[anchor.id] ?? ""
-            let provider = routerConfig.makeLLMProvider(for: routerConfig.reasoningRoute)
-            let embedder = routerConfig.makeEmbeddingProvider()
-            do {
-                let proposal = try await viewCompiler.proposeAnchorInlineEdit(
-                    anchor: anchor,
-                    currentMarkdown: currentMarkdown,
-                    instruction: instruction,
-                    provider: provider,
-                    model: routerConfig.reasoningRoute.model,
-                    embeddingProvider: embedder,
-                    embeddingModelKey: routerConfig.activeEmbeddingModelKey
-                )
-                if let anchorStore {
-                    proposals = try await anchorStore.listProposals()
-                }
-                openAnchorTab(anchor)
-                showToast("已为「\(anchor.title)」生成 \(proposal.pendingHunkCount) 处修改建议")
-                return AgentToolExecutionResult(
-                    toolName: call.name,
-                    ok: true,
-                    summary: "已向「\(anchor.title)」提交 \(proposal.pendingHunkCount) 处行内修改建议（待审批）",
-                    output: "已遵守安全阀：未直接覆写原文，已打开审阅视图供用户逐条接受/编辑/拒绝。"
-                )
-            } catch {
-                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "生成修改建议失败", output: error.localizedDescription)
-            }
+            return await submitAnchorEditSuggestion(for: anchor, instruction: instruction)
 
         case "update_current_draft":
             let content = call.string("content") ?? ""
@@ -334,7 +324,9 @@ extension AppState {
             }
             let layoutRaw = call.string("layout") ?? "outline"
             let hint = LayoutHint(rawValue: layoutRaw) ?? .outline
-            await compileIntentInNewTab(query: query, layoutHint: hint)
+            guard await compileIntentInNewTab(query: query, layoutHint: hint) else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "生成视图失败", output: "")
+            }
             return AgentToolExecutionResult(
                 toolName: call.name,
                 ok: true,
@@ -350,7 +342,13 @@ extension AppState {
                   let viewCompiler else {
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "当前未打开 AI 视图页", output: "")
             }
-            let recalled = viewRecalledEntries[viewID] ?? Array(entries.prefix(8))
+            guard compilingViewIDs.insert(viewID).inserted else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "该视图正在生成", output: "稍后可重试调整。")
+            }
+            defer {
+                if self.viewCompiler === viewCompiler { compilingViewIDs.remove(viewID) }
+            }
+            let recalled = viewRecalledEntries[viewID] ?? []
             let provider = routerConfig.makeLLMProvider(for: routerConfig.reasoningRoute)
             do {
                 let (updated, diff) = try await viewCompiler.steerView(
@@ -361,14 +359,13 @@ extension AppState {
                     model: routerConfig.reasoningRoute.model
                 ) { [weak self] update in
                     await MainActor.run {
-                        guard let self,
+                        guard let self, self.viewCompiler === viewCompiler,
                               let idx = self.savedViews.firstIndex(where: { $0.id == viewID }) else { return }
                         self.savedViews[idx].generatedMarkdown = update.partialMarkdown
                     }
                 }
-                if let idx = savedViews.firstIndex(where: { $0.id == viewID }) {
-                    savedViews[idx].generatedMarkdown = updated.generatedMarkdown
-                    savedViews[idx].updatedAt = Date()
+                if self.viewCompiler === viewCompiler, let idx = savedViews.firstIndex(where: { $0.id == viewID }) {
+                    savedViews[idx] = updated
                 }
                 steeringHistory.insert(diff, at: 0)
                 return AgentToolExecutionResult(
@@ -378,11 +375,16 @@ extension AppState {
                     output: "左侧视图已更新，并记录本次调整偏好。"
                 )
             } catch {
+                if self.viewCompiler === viewCompiler, let idx = savedViews.firstIndex(where: { $0.id == viewID }) {
+                    savedViews[idx] = existing
+                }
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "调整视图失败", output: error.localizedDescription)
             }
 
         case "run_ai_gardening":
-            await runGardeningNow(trigger: "agent_harness", silent: false)
+            guard await runGardeningNow(trigger: "agent_harness", silent: false) else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "整理未完成", output: "")
+            }
             openGardeningHubTab()
             return AgentToolExecutionResult(
                 toolName: call.name,

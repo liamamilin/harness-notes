@@ -14,11 +14,13 @@ extension AppState {
         completionSettings.maxOutputTokens = completionSettings.maxOutputTokens <= 0 ? 0 : min(16384, max(16, completionSettings.maxOutputTokens))
         let latest = completionSettings
         UserDefaults.standard.set(latest.activeStyleID, forKey: "HarnessNotes.completionActiveStyleID")
-        lastInternalWriteAt = Date()
+        guard let policyStore else { return }
         Task {
+            guard self.policyStore === policyStore else { return }
             do {
-                try await policyStore?.saveCompletionSettings(latest)
+                try await policyStore.saveCompletionSettings(latest)
             } catch {
+                guard self.policyStore === policyStore else { return }
                 lastErrorMessage = "保存补全风格失败：\(error.localizedDescription)"
             }
         }
@@ -168,22 +170,32 @@ extension AppState {
 
     struct AnchorProvenance {
         let sourceEntry: RawEntry?
+        let references: [AnchorReference]
         let backlinks: [AnchorBacklinkItem]
         let mentioningEntries: [RawEntry]
 
         var totalCount: Int {
-            (sourceEntry == nil ? 0 : 1) + backlinks.count + mentioningEntries.count
+            (sourceEntry == nil ? 0 : 1) + references.count + backlinks.count + mentioningEntries.count
         }
         var isEmpty: Bool { totalCount == 0 }
     }
 
+    struct AnchorReference: Identifiable {
+        let number: Int
+        let entry: RawEntry
+        var id: Int { number }
+    }
+
     func anchorProvenance(for anchorID: UUID) -> AnchorProvenance {
         guard let target = anchors.first(where: { $0.id == anchorID }) else {
-            return AnchorProvenance(sourceEntry: nil, backlinks: [], mentioningEntries: [])
+            return AnchorProvenance(sourceEntry: nil, references: [], backlinks: [], mentioningEntries: [])
         }
 
         let sourceEntry = target.sourceRawEntryID.flatMap { sourceID in
             entries.first(where: { $0.id == sourceID })
+        }
+        let references = (target.referenceRawEntryIDs ?? []).enumerated().compactMap { index, id in
+            entries.first(where: { $0.id == id }).map { AnchorReference(number: index + 1, entry: $0) }
         }
 
         let rawTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -213,6 +225,7 @@ extension AppState {
 
         return AnchorProvenance(
             sourceEntry: sourceEntry,
+            references: references,
             backlinks: backlinks,
             mentioningEntries: mentioningEntries
         )

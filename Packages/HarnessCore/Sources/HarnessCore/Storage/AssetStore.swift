@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 不可变附件存储（raw/assets/YYYY-MM/）：图片、文件拖拽/粘贴后统一归档，返回 Vault 内相对路径。
@@ -30,11 +31,23 @@ public actor AssetStore {
         return "raw/assets/\(monthFolder)/\(filename)"
     }
 
-    /// 将相对路径（或绝对路径）解析为磁盘文件 URL
-    public nonisolated func resolveURL(for path: String) -> URL {
-        if path.hasPrefix("/") {
-            return URL(fileURLWithPath: path)
-        }
-        return layout.rootURL.appendingPathComponent(path)
+    public nonisolated func resolveURL(for path: String) -> URL? {
+        Self.resolveRelativeURL(path, inside: layout.rootURL)
+    }
+
+    /// Markdown may refer to a file inside the Vault or beside an explicitly opened document.
+    public static func resolveRelativeURL(_ path: String, inside directory: URL) -> URL? {
+        guard directory.isFileURL, !path.isEmpty, !path.hasPrefix("/"), !path.contains("\0"),
+              let resolvedDirectory = realpath(directory.path, nil) else { return nil }
+        defer { free(resolvedDirectory) }
+        let rootPath = String(cString: resolvedDirectory)
+        let absolutePath = rootPath + "/" + path
+        guard let resolved = realpath(absolutePath, nil) else { return nil }
+        defer { free(resolved) }
+        let candidate = URL(fileURLWithPath: String(cString: resolved))
+        let rootComponents = URL(fileURLWithPath: rootPath, isDirectory: true).pathComponents
+        guard candidate.pathComponents.count > rootComponents.count,
+              candidate.pathComponents.starts(with: rootComponents) else { return nil }
+        return candidate
     }
 }

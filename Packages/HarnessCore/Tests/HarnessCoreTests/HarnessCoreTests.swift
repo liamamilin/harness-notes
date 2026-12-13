@@ -1,10 +1,127 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import HarnessCore
+
+@Test("附件只解析允许目录中的现有文件")
+func assetResolverKeepsFilesInsideRoot() throws {
+    let layout = try makeTempVaultLayout()
+    let other = try makeTempVaultLayout()
+    defer {
+        try? FileManager.default.removeItem(at: layout.rootURL)
+        try? FileManager.default.removeItem(at: other.rootURL)
+    }
+    let fileManager = FileManager.default
+    let local = layout.rawAssetsDirectoryURL.appendingPathComponent("local.png")
+    let external = other.rootURL.appendingPathComponent("external.png")
+    let alias = layout.rawAssetsDirectoryURL.appendingPathComponent("alias.png")
+    try Data([1]).write(to: local)
+    try Data([2]).write(to: external)
+    try fileManager.createSymbolicLink(at: alias, withDestinationURL: external)
+
+    let store = try AssetStore(layout: layout)
+    #expect(store.resolveURL(for: "raw/assets/local.png")?.lastPathComponent == "local.png")
+    #expect(store.resolveURL(for: "raw/assets/missing.png") == nil)
+    #expect(store.resolveURL(for: external.path) == nil)
+    #expect(store.resolveURL(for: "raw/assets/alias.png") == nil)
+}
+
+@Test("重复随记保留较新的版本，主索引和全文搜索使用同一版本")
+func duplicateRawEntriesKeepNewestVersion() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let store = try RawStreamStore(layout: layout)
+    let id = UUID()
+    let older = RawEntry(id: id, createdAt: Date(timeIntervalSince1970: 1000), content: "superseded")
+    let newer = RawEntry(id: id, createdAt: Date(timeIntervalSince1970: 2000), content: "current")
+    try await store.append(newer)
+    try await store.append(older)
+
+    #expect(try await store.readAll() == [newer])
+    #expect(try await store.read(ids: [id]) == [newer])
+
+    let database = try DatabaseManager()
+    try await database.index(entry: older)
+    try await database.upsertVector(entryID: id, model: "test", vector: [1, 0])
+    try await database.rebuildIndex(from: [older, newer])
+    #expect(try await database.countEntries() == 1)
+    #expect(try await database.search(query: "superseded").isEmpty)
+    #expect(try await database.search(query: "current").map(\.entry) == [newer])
+    #expect(try await database.entriesMissingEmbedding(forModel: "test") == [newer])
+}
+
+@Test("并行创建保留所有笔记，已接受的旧版建议不能再拒绝")
+func concurrentAnchorStoresPreserveManifest() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let first = try AnchorStore(layout: layout)
+    let second = try AnchorStore(layout: layout)
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for index in 0..<16 {
+            let store = index.isMultiple(of: 2) ? first : second
+            group.addTask {
+                try await store.createAnchor(title: "Note \(index)", markdown: "# Note \(index)")
+            }
+        }
+        try await group.waitForAll()
+    }
+    let anchors = try await first.listAnchors()
+    #expect(anchors.count == 16)
+    let anchor = try #require(anchors.first)
+    let accepted = ChangeProposal(targetAnchorID: anchor.id, sourceRawEntryIDs: [], rationale: "",
+                                  diffPatch: "", status: .accepted)
+    try await first.submitProposal(accepted)
+    await #expect(throws: AnchorStoreError.self) {
+        try await second.rejectProposal(id: accepted.id)
+    }
+    #expect(try await first.listProposals().first?.status == .accepted)
+}
+
+@Test("长文前缀延展命中，重复字符不会误命中精确缓存")
+func completionCacheMatchesLongPrefixExtension() async {
+    let cache = InlineCompletionCache()
+    let prefix = String(repeating: "a", count: 350)
+    await cache.store(completion: "ab", prefix: prefix, suffix: "", styleID: "test", model: "test", memoryEnabled: false)
+    #expect(await cache.lookup(prefix: prefix, suffix: "", styleID: "test", model: "test", memoryEnabled: false) == "ab")
+    #expect(await cache.lookup(prefix: prefix + "a", suffix: "", styleID: "test", model: "test", memoryEnabled: false) == "b")
+    #expect(await cache.lookup(prefix: prefix.dropLast() + "xa", suffix: "", styleID: "test", model: "test", memoryEnabled: false) == nil)
+}
+
+@Test("全文搜索的后备查询把百分号和下划线视为字面字符")
+func keywordSearchTreatsPunctuationLiterally() async throws {
+    let database = try DatabaseManager()
+    let ordinary = RawEntry(content: "ordinary text")
+    let punctuated = RawEntry(content: "50% and snake_case")
+    for entry in [ordinary, punctuated] {
+        try await database.index(entry: entry)
+    }
+    #expect(try await database.search(query: "%").map(\.entry.id) == [punctuated.id])
+    #expect(try await database.search(query: "_").map(\.entry.id) == [punctuated.id])
+}
+
+@Test("偏好保存保留多行、转义字符和显式空规则")
+func policyRoundTripsMultilineAndEmptyRules() {
+    let policy = UserPolicy(clusteringRules: [], styleRules: ["第一行\r\n第二行", #"字面 \n 和 "引号""#], reviewCadence: "daily")
+    #expect(PolicyStore.parseYAML(PolicyStore.serializeYAML(policy)) == policy)
+    #expect(PolicyStore.parseYAML("style_rules:\n").styleRules.isEmpty)
+    #expect(PolicyStore.parseYAML("review_cadence: daily").styleRules == UserPolicy().styleRules)
+}
+
+@Test("复制富文本保留代码标点并清理无效链接")
+func richHTMLKeepsCodeAndLimitsLinkSchemes() {
+    let markdown = #"**`a *b* <br>`** [示例](https://example.com/?a=1&b=2) [旧地址](ftp://example.com)"#
+    let html = MarkdownInlinePatcher.markdownToRichHTML(markdown)
+    #expect(html.contains("<strong><code"))
+    #expect(html.contains("a *b* &lt;br&gt;</code></strong>"))
+    #expect(html.contains(#"href="https://example.com/?a=1&amp;b=2""#))
+    #expect(html.contains("旧地址"))
+    #expect(!html.contains("ftp://"))
+}
 
 struct MockLLMProvider: LLMProvider {
     let providerName = "Mock"
     let responseChunks: [String]
+    var failAfterChunks = false
 
     func listModels() async throws -> [LLMModelInfo] {
         [LLMModelInfo(name: "mock-model")]
@@ -21,9 +138,43 @@ struct MockLLMProvider: LLMProvider {
             for chunk in chunks {
                 continuation.yield(chunk)
             }
-            continuation.finish()
+            if failAfterChunks {
+                continuation.finish(throwing: URLError(.notConnectedToInternet))
+            } else {
+                continuation.finish()
+            }
         }
     }
+}
+
+@Test("离线时间线保留来源编号，调整中断时原视图和偏好历史不变")
+func offlineViewSourcesStayAttachedAndFailedSteeringPreservesView() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let rawStore = try RawStreamStore(layout: layout)
+    let database = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let policy = try PolicyStore(layout: layout)
+    let anchors = try AnchorStore(layout: layout)
+    let compiler = ViewCompilerActor(database: database, policyStore: policy, anchorStore: anchors)
+    let old = RawEntry(createdAt: Date(timeIntervalSince1970: 1000), content: "冰川 第一次观测")
+    let recent = RawEntry(createdAt: Date(timeIntervalSince1970: 2000), content: "冰川 第二次观测")
+    try await rawStore.append(old)
+    try await rawStore.append(recent)
+    try await database.rebuildIndex(from: [recent, old])
+    let unavailable = MockLLMProvider(responseChunks: ["未完成"], failAfterChunks: true)
+
+    let fallback = try await compiler.compileView(query: "冰川", layoutHint: .timeline, provider: unavailable, model: "test") { _ in }
+    #expect(fallback.usedOfflineFallback == true)
+    for entry in [old, recent] {
+        let index = try #require(fallback.citedRawIDs.firstIndex(of: entry.id))
+        #expect(fallback.generatedMarkdown.contains("`[#\(index + 1)]`\n\(entry.content)"))
+    }
+    #expect(try await anchors.listSavedViews().first?.usedOfflineFallback == true)
+    await #expect(throws: URLError.self) {
+        try await compiler.steerView(existing: fallback, feedback: "缩写", recalledEntries: [recent, old], provider: unavailable, model: "test") { _ in }
+    }
+    #expect(try await anchors.listSavedViews().first?.generatedMarkdown == fallback.generatedMarkdown)
+    #expect(try await policy.loadSteeringHistory().isEmpty)
 }
 
 private func makeTempVaultLayout() throws -> VaultLayout {
@@ -32,6 +183,89 @@ private func makeTempVaultLayout() throws -> VaultLayout {
     let layout = VaultLayout(rootURL: dir)
     try layout.ensureDirectoriesExist()
     return layout
+}
+
+@Test("迁移旧 Vault 后用当前目录读写，保留笔记标识与历史")
+func relocatedVaultKeepsAnchorReadsAndWritesLocal() async throws {
+    let parent = try makeTempVaultLayout().rootURL
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: parent) }
+    let original = VaultLayout(rootURL: parent.appendingPathComponent("original"))
+    let copy = VaultLayout(rootURL: parent.appendingPathComponent("copy"))
+    let store = try AnchorStore(layout: original)
+    let doc = try await store.createAnchor(title: "测试", markdown: "原始正文", sourceRawEntryID: UUID())
+    let legacyEncoder = JSONEncoder()
+    legacyEncoder.dateEncodingStrategy = .iso8601
+    try legacyEncoder.encode([doc]).write(to: original.anchorsManifestURL)
+    try fm.copyItem(at: original.rootURL, to: copy.rootURL)
+
+    let reopened = try AnchorStore(layout: copy)
+    let copied = try #require(try await reopened.listAnchors().first)
+    #expect(copied.id == doc.id)
+    #expect(copied.sourceRawEntryID == doc.sourceRawEntryID)
+    #expect(try await reopened.readContent(of: copied) == "原始正文")
+    _ = try await reopened.saveUserEdit(anchorID: copied.id, newContent: "仅更新副本")
+    #expect(try await store.readContent(of: doc) == "原始正文")
+    let manifest = try String(contentsOf: copy.anchorsManifestURL, encoding: .utf8)
+    #expect(!manifest.contains("original"))
+
+    try fm.moveItem(at: original.rootURL, to: parent.appendingPathComponent("unavailable"))
+    let reloaded = try AnchorStore(layout: copy)
+    #expect(try await reloaded.readContent(of: copied) == "仅更新副本")
+    let snapshot = try #require(try await reloaded.listSnapshots(anchorID: copied.id).first)
+    _ = try await reloaded.restoreSnapshot(anchorID: copied.id, snapshotID: snapshot.id)
+    #expect(try await reloaded.readContent(of: copied) == "原始正文")
+}
+
+@Test("接受建议后状态文件暂不可写，重启和重试不会重复追加")
+func approvalCanBeRecoveredAfterProposalWriteFailure() async throws {
+    let layout = try makeTempVaultLayout()
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: layout.rootURL) }
+    let store = try AnchorStore(layout: layout)
+    let anchor = try await store.createAnchor(title: "审阅", markdown: "旧正文")
+    let hunk = DiffHunk(proposedText: "新增段落", rationale: "测试")
+    let proposed = ChangeProposal(targetAnchorID: anchor.id, sourceRawEntryIDs: [], rationale: "测试", diffPatch: "", hunks: [hunk])
+    try await store.submitProposal(proposed)
+
+    let compiled = layout.compiledDirectoryURL.path
+    try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: compiled)
+    defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: compiled) }
+    _ = try await store.acceptHunk(proposalID: proposed.id, hunkID: hunk.id)
+    let reopened = try AnchorStore(layout: layout)
+    #expect(try await reopened.listProposals().first?.status == .accepted)
+    _ = try await reopened.acceptHunk(proposalID: proposed.id, hunkID: hunk.id)
+    #expect(try await reopened.readContent(of: anchor).components(separatedBy: "新增段落").count == 2)
+
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: compiled)
+    #expect(try await reopened.listProposals().first?.status == .accepted)
+    #expect(try fm.contentsOfDirectory(atPath: layout.anchorsHistoryDirectoryURL.path).count == 1)
+    let snapshot = try #require(try await reopened.listSnapshots(anchorID: anchor.id).first)
+    _ = try await reopened.restoreSnapshot(anchorID: anchor.id, snapshotID: snapshot.id)
+    #expect(try await reopened.readContent(of: anchor) == "旧正文")
+}
+
+@Test("MCP 和应用分别提交建议时，保留双方所有待审条目")
+func separateAnchorStoresPreserveConcurrentSubmissions() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let app = try AnchorStore(layout: layout)
+    let client = try AnchorStore(layout: layout)
+    let doc = try await app.createAnchor(title: "并发", markdown: "正文")
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for index in 0..<12 {
+            let store = index.isMultiple(of: 2) ? app : client
+            group.addTask {
+                _ = try await store.submitProposal(ChangeProposal(
+                    targetAnchorID: doc.id, sourceRawEntryIDs: [], rationale: "建议 \(index)",
+                    diffPatch: "", proposedAddition: "附加正文 \(index)"
+                ))
+            }
+        }
+        try await group.waitForAll()
+    }
+    #expect(try await app.listProposals().count == 12)
+    #expect(try await app.readContent(of: doc) == "正文")
 }
 
 @Test("RawStreamStore 严格 Append-Only 写入并按月分片读取")
@@ -53,6 +287,76 @@ func rawStreamAppendAndRead() async throws {
     let cited = try await store.read(ids: [e1.id])
     #expect(cited.count == 1)
     #expect(cited.first?.content == e1.content)
+}
+
+@Test("随记写入跨存储实例串行追加，旧的截断记录不会遮住后续随记")
+func rawStreamAppendSurvivesAnInterruptedLine() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let first = try RawStreamStore(layout: layout)
+    let second = try RawStreamStore(layout: layout)
+    let initial = RawEntry(content: "已有随记")
+    let month = try await first.append(initial)
+    let handle = try FileHandle(forWritingTo: month)
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data([0x7B, 0xE7]))
+    try handle.close()
+    let originalBytes = try Data(contentsOf: month)
+
+    let added = try await withThrowingTaskGroup(of: UUID.self) { group in
+        for number in 0..<12 {
+            let writer = number.isMultiple(of: 2) ? first : second
+            group.addTask {
+                let entry = RawEntry(createdAt: initial.createdAt, content: "追加 \(number)")
+                try await writer.append(entry)
+                return entry.id
+            }
+        }
+        var ids: Set<UUID> = [initial.id]
+        for try await id in group { ids.insert(id) }
+        return ids
+    }
+    #expect(try Data(contentsOf: month).starts(with: originalBytes))
+    #expect(Set(try await first.readAll().map(\.id)) == added)
+}
+
+@Test("磁盘索引无法打开时，用临时索引重建并检索随记")
+func indexOpenFailureUsesTemporaryIndex() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    try FileManager.default.createDirectory(at: layout.databaseFileURL, withIntermediateDirectories: false)
+    let raw = try RawStreamStore(layout: layout)
+    let note = RawEntry(content: "磁盘索引故障时保留原文")
+    try await raw.append(note)
+    let index = try DatabaseManager.openSearchIndex(at: layout.databaseFileURL)
+    #expect(index.isTemporary)
+    let ingestion = IngestionActor(rawStore: raw, database: index.database)
+    try await ingestion.warmIndex()
+    #expect(try await ingestion.search(query: "保留原文").first?.entry.id == note.id)
+}
+
+@Test("随记完成落盘而索引失败时仍可按原文查找，修复索引后无重复")
+func ingestionReturnsSavedEntryWhenIndexingFails() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let raw = try RawStreamStore(layout: layout)
+    let database = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let ingestion = IngestionActor(rawStore: raw, database: database)
+    var connection: OpaquePointer?
+    try #require(sqlite3_open(layout.databaseFileURL.path, &connection) == SQLITE_OK)
+    defer { sqlite3_close(connection) }
+    let failIndex = "CREATE TRIGGER fail_index BEFORE INSERT ON raw_entries BEGIN SELECT RAISE(FAIL, 'test write failure'); END"
+    try #require(sqlite3_exec(connection, failIndex, nil, nil, nil) == SQLITE_OK)
+
+    let entry = try await ingestion.ingest(content: "先保存原文，再更新索引")
+    #expect(await ingestion.indexNeedsRebuild)
+    #expect(try await ingestion.search(query: "保存原文").map(\.entry.id) == [entry.id])
+    #expect(try await raw.readAll().map(\.id) == [entry.id])
+
+    try #require(sqlite3_exec(connection, "DROP TRIGGER fail_index", nil, nil, nil) == SQLITE_OK)
+    _ = try await ingestion.syncIndexFromRawStream()
+    #expect(await !ingestion.indexNeedsRebuild)
+    #expect(try await ingestion.search(query: "保存原文").map(\.entry.id) == [entry.id])
 }
 
 @Test("IngestionActor 与 GRDB FTS5 支持中英文全文检索与全量重建")
@@ -336,12 +640,14 @@ func draftAndAssetPersistence() async throws {
     let loaded = try await draftStore.loadDrafts()
     #expect(loaded.count == 1)
     #expect(loaded.first?.content == "尚未提交的灵感草稿")
+    try JSONEncoder().encode([d1]).write(to: layout.draftsFileURL, options: .atomic)
+    #expect(try await draftStore.loadDrafts() == [d1])
 
     let assetStore = try AssetStore(layout: layout)
     let sampleBytes = Data([0x89, 0x50, 0x4E, 0x47])
     let relPath = try await assetStore.saveAsset(data: sampleBytes, fileExtension: "png")
     #expect(relPath.hasPrefix("raw/assets/"))
-    let absURL = assetStore.resolveURL(for: relPath)
+    let absURL = try #require(assetStore.resolveURL(for: relPath))
     #expect(FileManager.default.fileExists(atPath: absURL.path))
 }
 
@@ -625,6 +931,7 @@ private final class ScriptedMultiTurnLLMProvider: LLMProvider, @unchecked Sendab
     let providerName = "ScriptedMock"
     private let turns: [String]
     private var cursor = 0
+    private(set) var requests: [[LLMMessage]] = []
 
     init(turns: [String]) {
         self.turns = turns
@@ -634,6 +941,7 @@ private final class ScriptedMultiTurnLLMProvider: LLMProvider, @unchecked Sendab
     func checkHealth() async -> Bool { true }
 
     func streamChat(messages: [LLMMessage], options: LLMRequestOptions) -> AsyncThrowingStream<String, Error> {
+        requests.append(messages)
         let reply = cursor < turns.count ? turns[cursor] : "完成。"
         cursor += 1
         return AsyncThrowingStream { continuation in
@@ -687,6 +995,128 @@ func agentHarnessMultiStepToolLoop() async throws {
     #expect(result.toolTraces[1].toolName == "bookmark_document")
     #expect(result.finalAnswer.contains("思考与研究"))
     #expect(!result.finalAnswer.contains("<tool_call>"))
+}
+
+@Test("仅对话模式仅传手动引用，忽略工具调用和自动召回")
+func agentHarnessManualContextBoundary() async throws {
+    let provider = ScriptedMultiTurnLLMProvider(turns: [
+        #"<tool_call>{"name":"read_anchor","arguments":{}}</tool_call>"#
+    ])
+    let snapshot = HarnessWorkspaceSnapshot(
+        activeTabDescription: "PRIVATE_PAGE",
+        currentDraftPreview: "PRIVATE_DRAFT",
+        openTabs: [.init(title: "PRIVATE_TAB", kindLabel: "写作", isActive: true)],
+        recentEntries: [.init(index: 1, id: UUID(), timestamp: "now", snippet: "PRIVATE_RECENT")],
+        bookmarkFolders: ["PRIVATE_FOLDER"],
+        referencedContexts: [("PUBLIC_TITLE", "PUBLIC_REFERENCE")],
+        policySummary: "PRIVATE_POLICY"
+    )
+    let result = try await AgentHarnessEngine().runTurn(
+        userPrompt: "PUBLIC_PROMPT",
+        workspaceSnapshot: snapshot,
+        recalledEntries: [RawEntry(content: "PRIVATE_RECALL")],
+        conversationHistory: [.init(role: .user, content: "PUBLIC_HISTORY")],
+        provider: provider,
+        model: "scripted",
+        allowTools: false,
+        executeTool: { call in
+            Issue.record("Unexpected tool call: \(call.name)")
+            return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "", output: "")
+        }
+    )
+    let payload = provider.requests.flatMap { $0 }.map(\.content).joined(separator: "\n")
+    #expect(provider.requests.count == 1)
+    #expect(payload.contains("PUBLIC_REFERENCE"))
+    #expect(payload.contains("PUBLIC_HISTORY"))
+    #expect(payload.contains("PUBLIC_PROMPT"))
+    #expect(!payload.contains("PRIVATE_"))
+    #expect(result.citedEntries.isEmpty)
+    #expect(result.toolTraces.isEmpty)
+}
+
+@Test("直接修改只由本轮明确命令授权")
+func anchorChatEditIntentRequiresExplicitCommand() {
+    #expect(AnchorChatEditIntent.recognize("你直接帮我调整修改啊") == .direct)
+    #expect(AnchorChatEditIntent.recognize("请直接把第一段改为更清晰的文字") == .direct)
+    #expect(AnchorChatEditIntent.recognize("把《语言笔记》直接改写") == .direct)
+    #expect(AnchorChatEditIntent.recognize("给这篇笔记生成行内修改建议") == .review)
+    #expect(AnchorChatEditIntent.recognize("我取消了保护") == nil)
+    #expect(AnchorChatEditIntent.recognize("请不要直接改") == nil)
+    #expect(AnchorChatEditIntent.recognize("直接改第一段，不要实际写入") == nil)
+    #expect(AnchorChatEditIntent.recognize("直接改可以吗？") == nil)
+    #expect(AnchorChatEditIntent.recognize("「直接改」是什么意思？") == nil)
+    #expect(AnchorChatEditIntent.recognize("好，那就直接修改《语言笔记》") == .direct)
+    #expect(AnchorChatEditIntent.namedTargets(in: "直接修改《语言笔记》，用《语法资料》作参考") == ["语言笔记"])
+    #expect(AnchorChatEditIntent.namedTargets(in: "直接修改第一段里有关《语法资料》的例子").isEmpty)
+    #expect(AnchorChatEditIntent.namedTargets(in: "直接修改《语言笔记》和《语法资料》") == ["语言笔记", "语法资料"])
+}
+
+@Test("AI 直改验证唯一的原文、保护状态与保存前快照")
+func directAnchorEditUsesCheckedStorage() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let store = try AnchorStore(layout: layout)
+    let database = try DatabaseManager(databaseURL: layout.databaseFileURL)
+    let compiler = ViewCompilerActor(database: database, policyStore: try PolicyStore(layout: layout), anchorStore: store)
+    let original = "# 笔记\n\n要替换的句子。\n\n保留尾段。\n"
+    let anchor = try await store.createAnchor(title: "笔记", markdown: original, isLocked: false)
+    let updated = try #require(await compiler.prepareDirectAnchorEdit(
+        anchor: anchor, currentMarkdown: original, instruction: "直接修改第一句",
+        provider: MockLLMProvider(responseChunks: [#"{"mode":"replace","original_quote":"要替换的句子。","proposed_text":"新句子。"}"#]),
+        model: "mock"
+    ))
+    #expect(updated == "# 笔记\n\n新句子。\n\n保留尾段。\n")
+    #expect(try await store.readContent(of: anchor) == original)
+    _ = try await store.setLocked(anchorID: anchor.id, isLocked: true)
+    await #expect(throws: AnchorStoreError.self) {
+        try await store.agentWrite(anchorID: anchor.id, newContent: updated, expectedContent: original)
+    }
+    _ = try await store.setLocked(anchorID: anchor.id, isLocked: false)
+    _ = try await store.agentWrite(anchorID: anchor.id, newContent: updated, expectedContent: original)
+    #expect(try await store.readContent(of: anchor) == updated)
+    #expect(try await store.listSnapshots(anchorID: anchor.id).map(\.content) == [original])
+    #expect(try await store.listProposals().isEmpty)
+    await #expect(throws: MarkdownWriteConflict.self) {
+        try await store.agentWrite(anchorID: anchor.id, newContent: "覆盖", expectedContent: original)
+    }
+    #expect(try await store.readContent(of: anchor) == updated)
+    #expect(HunkMatcher.applying(originalText: "aa", proposedText: "b", paragraphIndex: nil, to: "aaa") == nil)
+}
+
+@Test("没有提案执行回执时隐藏模型编造的成功提示")
+func unconfirmedNoteEditIsNotReportedAsCompleted() async throws {
+    let provider = ScriptedMultiTurnLLMProvider(turns: [
+        "修改建议已经生成并打开在审阅页了。"
+    ])
+    let result = try await AgentHarnessEngine().runTurn(
+        userPrompt: "你整理一下大纲", workspaceSnapshot: .init(activeTabDescription: "笔记"),
+        recalledEntries: [], conversationHistory: [], provider: provider, model: "scripted",
+        executeTool: { call in
+            Issue.record("Unexpected tool call: \(call.name)")
+            return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "", output: "")
+        }
+    )
+    #expect(result.toolTraces.isEmpty)
+    #expect(result.finalAnswer.contains("本轮没有执行"))
+    #expect(!result.finalAnswer.contains("已经生成"))
+}
+
+@Test("同一速记提交跨存储实例重试只追加一条")
+func rawStreamAppendOnceAcrossInstances() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let first = try RawStreamStore(layout: layout)
+    let second = try RawStreamStore(layout: layout)
+    let entry = RawEntry(content: "一条待提交的速记", source: .voice)
+    async let firstResult = first.appendOnce(entry)
+    async let secondResult = second.appendOnce(entry)
+    let (a, b) = try await (firstResult, secondResult)
+
+    #expect(a.id == entry.id)
+    #expect(b.id == entry.id)
+    let readFromDisk = try await second.readAll()
+    #expect(readFromDisk.map(\.id) == [entry.id])
+    #expect(readFromDisk.first?.source == .voice)
 }
 
 @Test("InlineCompletionEngine 幽灵字清洗、前文去重、逐句切分与补全风格持久化")
@@ -1074,7 +1504,14 @@ func markdownInlinePatcherCoreBehavior() {
     #expect(convertedMD.contains("[链接](https://example.com)"))
     #expect(convertedMD.contains("- 条目一"))
 
-    // 6. Markdown 导出富文本 HTML（含表格边框与加粗）
+    // 6. Visual 空文档起写 + 回车插入空行
+    #expect(MarkdownInlinePatcher.updateLine(in: "", lineIndex: 0, newLine: "# 标题") == "# 标题")
+    let withBlank = MarkdownInlinePatcher.insertLineAfter(in: "# 标题", lineIndex: 0, newLine: "")
+    #expect(withBlank == "# 标题\n")
+    let withPara = MarkdownInlinePatcher.insertLineAfter(in: "# 标题\n正文", lineIndex: 0, newLine: "新段")
+    #expect(withPara == "# 标题\n新段\n正文")
+
+    // 7. Markdown 导出富文本 HTML（含表格边框与加粗）
     let richHTML = MarkdownInlinePatcher.markdownToRichHTML(editedCell)
     #expect(richHTML.contains("<table"))
     #expect(richHTML.contains("T1-01"))

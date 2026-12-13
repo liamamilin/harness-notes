@@ -59,6 +59,7 @@ public struct OllamaProvider: FIMCompletionProvider, EmbeddingProvider, Sendable
             model: options.model,
             messages: messages.map { OllamaChatMessage(role: $0.role.rawValue, content: $0.content) },
             stream: true,
+            think: options.disableThinking ? false : nil,
             options: OllamaChatOptions(temperature: options.temperature, numPredict: options.maxTokens)
         )
 
@@ -96,6 +97,8 @@ public struct OllamaProvider: FIMCompletionProvider, EmbeddingProvider, Sendable
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish()
+                } catch let error as LLMProviderError {
+                    continuation.finish(throwing: error)
                 } catch {
                     continuation.finish(throwing: LLMProviderError.connectionFailed(error.localizedDescription))
                 }
@@ -157,6 +160,8 @@ public struct OllamaProvider: FIMCompletionProvider, EmbeddingProvider, Sendable
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish()
+                } catch let error as LLMProviderError {
+                    continuation.finish(throwing: error)
                 } catch {
                     continuation.finish(throwing: LLMProviderError.connectionFailed(error.localizedDescription))
                 }
@@ -226,6 +231,7 @@ private struct OllamaChatRequest: Encodable {
     let model: String
     let messages: [OllamaChatMessage]
     let stream: Bool
+    let think: Bool?
     let options: OllamaChatOptions
 }
 

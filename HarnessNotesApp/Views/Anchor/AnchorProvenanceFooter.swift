@@ -15,6 +15,9 @@ struct AnchorProvenanceFooter: View {
         if provenance.sourceEntry != nil {
             parts.append("源自 1 条随记")
         }
+        if !provenance.references.isEmpty {
+            parts.append("\(provenance.references.count) 条参考随记")
+        }
         if !provenance.backlinks.isEmpty {
             parts.append("\(provenance.backlinks.count) 篇反向链接")
         }
@@ -56,6 +59,14 @@ struct AnchorProvenanceFooter: View {
                         if let source = provenance.sourceEntry {
                             provenanceSection(title: "从这条随记转来", icon: "arrow.turn.down.right") {
                                 provenanceEntryRow(source, badge: "源随记")
+                            }
+                        }
+
+                        if !provenance.references.isEmpty {
+                            provenanceSection(title: "参考随记", icon: "doc.text") {
+                                ForEach(provenance.references) { source in
+                                    provenanceEntryRow(source.entry, badge: "来源 \(source.number)")
+                                }
                             }
                         }
 

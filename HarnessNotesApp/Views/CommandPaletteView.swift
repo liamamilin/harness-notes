@@ -372,8 +372,14 @@ struct CommandPaletteView: View {
         }
         .onAppear {
             selectedIndex = 0
+        }
+        .defaultFocus($queryFocused, true, priority: .userInitiated)
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
             queryFocused = true
         }
+        .onDisappear { appState.restoreFocusAfterCommandPalette() }
         .onExitCommand {
             dismiss()
         }

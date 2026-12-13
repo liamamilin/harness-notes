@@ -11,11 +11,17 @@ extension AppState {
             rootURL: URL(fileURLWithPath: vaultPath, isDirectory: true),
             useExternalCacheIndex: useExternalCacheIndex
         )
+        if vaultLayout.rootURL != layout.rootURL {
+            startNewChatSession()
+            chatSessions = []
+            QuickCaptureController.shared.closeForVaultSwitch()
+        }
         self.vaultLayout = layout
         do {
             try layout.ensureDirectoriesExist()
             let rawStore = try RawStreamStore(layout: layout)
-            let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+            let index = try DatabaseManager.openSearchIndex(at: layout.databaseFileURL)
+            let db = index.database
             let policyStore = try PolicyStore(layout: layout)
             let anchorStore = try AnchorStore(layout: layout)
             let bookmarkStore = try BookmarkStore(layout: layout)
@@ -42,7 +48,13 @@ extension AppState {
             self.viewCompiler = compiler
             self.gardeningActor = gardening
 
-            self.entries = try await ingestion.syncIndexFromRawStream()
+            self.isSearchIndexTemporary = index.isTemporary
+            if let indexedEntries = try? await ingestion.syncIndexFromRawStream() {
+                self.entries = indexedEntries
+            } else {
+                self.entries = try await rawStore.readAll()
+            }
+            self.searchIndexNeedsRebuild = await ingestion.indexNeedsRebuild
             self.policy = try await policyStore.loadPolicy()
             var loadedCompletion = (try? await policyStore.loadCompletionSettings()) ?? .default
             // 一次性迁移：仅「记忆关联」风格默认带入历史随记，其余内置风格不再每次触发都检索并注入记忆（直接省 token 与延迟）
@@ -118,7 +130,7 @@ extension AppState {
                tabs[0].kind == .write,
                (draftsByTabID[tabs[0].id] ?? "").isEmpty {
                 if let savedSession = loadWorkspaceTabsSession(), !savedSession.tabs.isEmpty {
-                    let validTabs = savedSession.tabs.compactMap { tab -> BrowserTab? in
+                    var validTabs = savedSession.tabs.compactMap { tab -> BrowserTab? in
                         var copy = tab
                         switch tab.kind {
                         case .anchor(let id):
@@ -143,6 +155,10 @@ extension AppState {
                         default:
                             return copy
                         }
+                    }
+                    let restoredIDs = Set(validTabs.map(\.id))
+                    validTabs += restoredDrafts.filter { !restoredIDs.contains($0.id) }.map {
+                        BrowserTab(id: $0.id, kind: .write, title: Self.draftTitle(from: $0.content))
                     }
                     if !validTabs.isEmpty {
                         tabs = validTabs
@@ -233,6 +249,7 @@ extension AppState {
         guard let bookmarkStore else { return }
         let fileExists = FileManager.default.fileExists(atPath: vaultLayout.bookmarksFileURL.path)
         var snapshot = (try? await bookmarkStore.load()) ?? BookmarksSnapshot()
+        guard self.bookmarkStore === bookmarkStore else { return }
 
         // 清理无效父分组/环路与已失效的目标
         let originalSnapshot = snapshot
@@ -275,15 +292,39 @@ extension AppState {
             try? await bookmarkStore.save(snapshot)
         }
 
+        guard self.bookmarkStore === bookmarkStore else { return }
         bookmarkFolders = snapshot.folders
         bookmarkEntries = snapshot.entries
     }
 
     func switchVaultFolder(to url: URL) async {
+        guard !isSwitchingVault else { return }
+        isSwitchingVault = true
+        defer { isSwitchingVault = false }
+        let candidate = VaultLayout(rootURL: url, useExternalCacheIndex: useExternalCacheIndex)
+        do {
+            try candidate.ensureDirectoriesExist()
+            let candidateAnchors = try AnchorStore(layout: candidate)
+            _ = try await candidateAnchors.listAnchors()
+        } catch {
+            lastErrorMessage = "无法打开所选资料库。\(error.localizedDescription)"
+            return
+        }
+        guard await flushAllDirtyDocuments(), await flushDraftsAndTabsImmediately(showError: true) else { return }
         vaultPath = url.path
         UserDefaults.standard.set(vaultPath, forKey: "HarnessNotes.vaultPath")
         anchorContents = [:]
+        anchorSaveLedger = DocumentSaveLedger()
+        anchorSaveJobs = [:]
+        anchorConflicts = []
+        lastAutoSnapshotAtByAnchor = [:]
+        lastInternalWriteAt = .distantPast
         viewRecalledEntries = [:]
+        compilingViewIDs = []
+        viewCompilationErrors = [:]
+        gardeningJob?.cancel()
+        gardeningJob = nil
+        gardeningStage = nil
         draftsByTabID = [:]
         let home = BrowserTab(kind: .write, title: "写作")
         tabs = [home]
@@ -291,7 +332,7 @@ extension AppState {
         tabHistory = [home.id]
         historyCursor = 0
         await bootstrapVault()
-        showToast("已切换 Vault：\(url.lastPathComponent)")
+        if lastErrorMessage == nil { showToast("已切换资料库：\(url.lastPathComponent)") }
     }
 
     func loadDemoVault() async {
@@ -327,6 +368,7 @@ extension AppState {
         } catch {
             lastErrorMessage = "重建索引失败：\(error.localizedDescription)"
         }
+        searchIndexNeedsRebuild = await ingestion.indexNeedsRebuild
     }
 
     func revealVaultInFinder() {
@@ -348,35 +390,46 @@ extension AppState {
     }
 
     func scheduleDraftAutoSave() {
-        draftSaveTask?.cancel()
-        let snapshot: [SavedDraft] = tabs
-            .filter { $0.kind == .write }
-            .compactMap { tab in
-                let text = draftsByTabID[tab.id] ?? ""
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                return SavedDraft(id: tab.id, content: text, updatedAt: Date())
-            }
+        let previous = draftSaveTask
+        previous?.cancel()
+        let snapshot = pendingWritingDrafts()
         let store = draftStore
         draftSaveTask = Task {
             try? await Task.sleep(for: .milliseconds(350))
+            await previous?.value
             guard !Task.isCancelled else { return }
             try? await store?.saveDrafts(snapshot)
         }
     }
 
-    func flushDraftsAndTabsImmediately() {
-        persistWorkspaceTabs()
-        let snapshot: [SavedDraft] = tabs
+    private func pendingWritingDrafts() -> [SavedDraft] {
+        tabs
             .filter { $0.kind == .write }
             .compactMap { tab in
                 let text = draftsByTabID[tab.id] ?? ""
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                 return SavedDraft(id: tab.id, content: text, updatedAt: Date())
             }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted]
-        if let data = try? encoder.encode(snapshot) {
-            try? data.write(to: vaultLayout.draftsFileURL, options: .atomic)
+    }
+
+    @discardableResult
+    func flushDraftsAndTabsImmediately(showError: Bool = false) async -> Bool {
+        persistWorkspaceTabs()
+        let job = draftSaveTask
+        job?.cancel()
+        await job?.value
+        let snapshot = pendingWritingDrafts()
+        do {
+            guard let draftStore else {
+                if snapshot.isEmpty { return true }
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try await draftStore.saveDrafts(snapshot)
+            return true
+        } catch {
+            guard !snapshot.isEmpty else { return true }
+            if showError { lastErrorMessage = "写作草稿暂时无法保存。草稿仍在写作页。\(error.localizedDescription)" }
+            return false
         }
     }
 
@@ -411,19 +464,21 @@ extension AppState {
         guard let assetStore else { return nil }
         do {
             let relativePath = try await assetStore.saveAsset(data: data, fileExtension: fileExtension)
+            guard self.assetStore === assetStore else { return nil }
             showToast("图片已归档至 \(relativePath)")
             return relativePath
         } catch {
+            guard self.assetStore === assetStore else { return nil }
             lastErrorMessage = "保存图片失败：\(error.localizedDescription)"
             return nil
         }
     }
 
-    func resolveAssetURL(for path: String) -> URL {
+    func resolveAssetURL(for path: String) -> URL? {
         if let assetStore {
             return assetStore.resolveURL(for: path)
         }
-        return vaultLayout.rootURL.appendingPathComponent(path)
+        return AssetStore.resolveRelativeURL(path, inside: vaultLayout.rootURL)
     }
 
     // MARK: - FSEvents 外部文件热监听（兼容 VS Code / Obsidian / 终端编辑）
@@ -432,11 +487,7 @@ extension AppState {
         fileWatcher?.stop()
         let watcher = VaultFileWatcher(layout: layout) { [weak self] event in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                // 忽略刚刚由本 App 自己触发的落盘事件
-                if Date().timeIntervalSince(self.lastInternalWriteAt) < 1.2 {
-                    return
-                }
+                guard let self, self.vaultLayout == layout else { return }
                 await self.handleExternalVaultChange(event)
             }
         }
@@ -445,12 +496,50 @@ extension AppState {
     }
 
     private func handleExternalVaultChange(_ event: VaultFileWatcher.ChangeEvent) async {
+        let layout = vaultLayout
+        if event.contains(.proposals), let anchorStore,
+           let current = try? await anchorStore.listProposals(), self.anchorStore === anchorStore {
+            proposals = current
+        }
+        if event.contains(.raw), let rawStore,
+           let current = try? await rawStore.readAll(), self.rawStore === rawStore {
+            var merged = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var changed = false
+            var replaced = false
+            for entry in current {
+                if let previous = merged[entry.id] {
+                    guard entry.createdAt > previous.createdAt else { continue }
+                    replaced = true
+                }
+                merged[entry.id] = entry
+                changed = true
+            }
+            if changed {
+                entries = merged.values.sorted { $0.createdAt > $1.createdAt }
+                if let ingestion {
+                    if replaced {
+                        _ = try? await ingestion.syncIndexFromRawStream()
+                    } else {
+                        try? await ingestion.warmIndex()
+                    }
+                    let needsRebuild = await ingestion.indexNeedsRebuild
+                    guard self.ingestion === ingestion else { return }
+                    searchIndexNeedsRebuild = needsRebuild
+                }
+                let query = searchQuery
+                if !query.isEmpty { await performSearch(query) }
+            }
+        }
+        guard vaultLayout == layout else { return }
         var reloadedAny = false
-        if event.touchedAnchors, let anchorStore {
-            if let list = try? await anchorStore.listAnchors() {
+        if event.contains(.anchors), Date().timeIntervalSince(lastInternalWriteAt) >= 1.2, let anchorStore {
+            if let list = try? await anchorStore.listAnchors(), self.anchorStore === anchorStore {
                 anchors = list
                 for doc in list {
-                    if let diskText = try? await anchorStore.readContent(of: doc),
+                    if pendingAnchorDraft(anchorID: doc.id) == nil,
+                       let diskText = try? await anchorStore.readContent(of: doc),
+                       self.anchorStore === anchorStore,
+                       pendingAnchorDraft(anchorID: doc.id) == nil,
                        anchorContents[doc.id] != diskText {
                         anchorContents[doc.id] = diskText
                         reloadedAny = true
@@ -458,14 +547,16 @@ extension AppState {
                 }
             }
         }
-        if event.touchedPolicy {
-            if let policyStore, let latestPolicy = try? await policyStore.loadPolicy(), latestPolicy != policy {
+        guard vaultLayout == layout else { return }
+        if event.contains(.policy) {
+            if let policyStore, let latestPolicy = try? await policyStore.loadPolicy(),
+               self.policyStore === policyStore, latestPolicy != policy {
                 policy = latestPolicy
                 reloadedAny = true
             }
-            await syncBookmarksFromStore()
+            if vaultLayout == layout { await syncBookmarksFromStore() }
         }
-        if reloadedAny {
+        if reloadedAny, vaultLayout == layout {
             showToast("检测到外部编辑器改动，已自动热重载")
         }
     }

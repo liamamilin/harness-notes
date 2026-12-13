@@ -7,6 +7,7 @@ import Foundation
 public actor IngestionActor {
     private let rawStore: RawStreamStore
     private let database: DatabaseManager
+    public private(set) var indexNeedsRebuild = false
 
     public init(rawStore: RawStreamStore, database: DatabaseManager) {
         self.rawStore = rawStore
@@ -22,8 +23,22 @@ public actor IngestionActor {
         embeddingProvider: (any EmbeddingProvider)? = nil,
         embeddingModelKey: String? = nil
     ) async throws -> RawEntry {
-        let cleaned = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        var metadata = extraMetadata
+        try await ingest(
+            RawEntry(content: content, source: source, metadata: extraMetadata),
+            embeddingProvider: embeddingProvider,
+            embeddingModelKey: embeddingModelKey
+        )
+    }
+
+    @discardableResult
+    public func ingest(
+        _ draft: RawEntry,
+        deduplicateByID: Bool = false,
+        embeddingProvider: (any EmbeddingProvider)? = nil,
+        embeddingModelKey: String? = nil
+    ) async throws -> RawEntry {
+        let cleaned = draft.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        var metadata = draft.metadata
         metadata["charCount"] = "\(cleaned.count)"
 
         let tags = Self.extractInlineTags(from: cleaned)
@@ -31,15 +46,28 @@ public actor IngestionActor {
             metadata["tags"] = tags.joined(separator: ",")
         }
 
-        let entry = RawEntry(
+        let candidate = RawEntry(
+            id: draft.id,
+            createdAt: draft.createdAt,
             content: cleaned,
-            source: source,
+            source: draft.source,
             metadata: metadata
         )
 
         // 铁律：先落盘不可变原始流，再写入可重建索引
-        _ = try await rawStore.append(entry)
-        try await database.index(entry: entry)
+        let entry: RawEntry
+        if deduplicateByID {
+            entry = try await rawStore.appendOnce(candidate)
+        } else {
+            _ = try await rawStore.append(candidate)
+            entry = candidate
+        }
+        do {
+            try await database.index(entry: entry)
+        } catch {
+            indexNeedsRebuild = true
+            return entry
+        }
 
         if let embeddingProvider {
             let modelKey = embeddingModelKey ?? embeddingProvider.modelName
@@ -57,8 +85,26 @@ public actor IngestionActor {
     /// 启动同步或一键重编索引：以 raw/ 为唯一真相源重建 SQLite FTS5
     public func syncIndexFromRawStream() async throws -> [RawEntry] {
         let entries = try await rawStore.readAll(newestFirst: true)
-        try await database.rebuildIndex(from: entries)
+        try await rebuildIndex(from: entries)
         return entries
+    }
+
+    /// 外部入口只在缓存与原始流有差异时尝试重建，索引失败仍可查原始流。
+    public func warmIndex() async throws {
+        let entries = try await rawStore.readAll()
+        if (try? await database.countEntries()) != entries.count {
+            try? await rebuildIndex(from: entries)
+        }
+    }
+
+    private func rebuildIndex(from entries: [RawEntry]) async throws {
+        do {
+            try await database.rebuildIndex(from: entries)
+            indexNeedsRebuild = false
+        } catch {
+            indexNeedsRebuild = true
+            throw error
+        }
     }
 
     /// 后台补全尚未向量化的原始记录（换 Embedding 模型时自动增量/全量补齐）
@@ -94,7 +140,8 @@ public actor IngestionActor {
     }
 
     public func search(query: String, limit: Int = 30) async throws -> [SearchHit] {
-        try await database.search(query: query, limit: limit)
+        if !indexNeedsRebuild, let hits = try? await database.search(query: query, limit: limit) { return hits }
+        return try await rawKeywordSearch(query: query, limit: limit)
     }
 
     /// 混合检索：FTS5 关键词 + 本地向量余弦相似度 RRF 融合
@@ -110,20 +157,33 @@ public actor IngestionActor {
                 SearchHit(entry: $0, snippet: $0.content, score: 0, matchKind: .keyword)
             }
         }
+        if indexNeedsRebuild { return try await rawKeywordSearch(query: trimmed, limit: limit) }
         var queryVec: [Float]? = nil
         if let embeddingProvider {
             queryVec = try? await embeddingProvider.embed(text: trimmed)
         }
-        return try await database.hybridSearch(
+        if let hits = try? await database.hybridSearch(
             query: trimmed,
             queryVector: queryVec,
             embeddingModel: embeddingModelKey ?? embeddingProvider?.modelName,
             limit: limit
-        )
+        ) { return hits }
+        return try await rawKeywordSearch(query: trimmed, limit: limit)
     }
 
     public func recentEntries(limit: Int = 100) async throws -> [RawEntry] {
-        try await database.fetchRecent(limit: limit)
+        if !indexNeedsRebuild, let indexed = try? await database.fetchRecent(limit: limit) { return indexed }
+        return Array(try await rawStore.readAll().prefix(max(0, limit)))
+    }
+
+    private func rawKeywordSearch(query: String, limit: Int) async throws -> [SearchHit] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        let entries = try await rawStore.readAll()
+        return entries.lazy.filter { entry in
+            terms.allSatisfy { entry.content.localizedCaseInsensitiveContains($0) }
+        }.prefix(max(0, limit)).map { entry in
+            SearchHit(entry: entry, snippet: String(entry.content.prefix(180)))
+        }
     }
 
     private static func extractInlineTags(from text: String) -> [String] {

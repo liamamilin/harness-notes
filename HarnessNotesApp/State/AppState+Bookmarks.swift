@@ -19,6 +19,7 @@ extension AppState {
         guard let bookmarkStore else { return nil }
         do {
             let (folder, snapshot) = try await bookmarkStore.createFolder(name: name, parentID: parentID)
+            guard self.bookmarkStore === bookmarkStore else { return nil }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
             if let parentID {
@@ -29,6 +30,7 @@ extension AppState {
             }
             return folder
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return nil }
             lastErrorMessage = "新建书签分组失败：\(error.localizedDescription)"
             return nil
         }
@@ -43,11 +45,13 @@ extension AppState {
         let folderName = bookmarkFolders.first { $0.id == id }?.name ?? "分组"
         do {
             let snapshot = try await bookmarkStore.moveFolder(id: id, toParentID: parentID)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
             let destLabel = parentID.map { folderPathLabel(for: $0) } ?? "书签栏顶层"
             showToast("已将「\(folderName)」移至「\(destLabel)」")
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "移动分组失败：\(error.localizedDescription)"
         }
     }
@@ -61,9 +65,11 @@ extension AppState {
         }
         do {
             let snapshot = try await bookmarkStore.reorderFolder(id: id, beforeFolderID: targetID)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "调整分组顺序失败：\(error.localizedDescription)"
         }
     }
@@ -72,9 +78,11 @@ extension AppState {
         guard let bookmarkStore, id != targetID else { return }
         do {
             let snapshot = try await bookmarkStore.reorderEntry(id: id, beforeEntryID: targetID)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "调整书签顺序失败：\(error.localizedDescription)"
         }
     }
@@ -135,10 +143,12 @@ extension AppState {
         guard let bookmarkStore else { return }
         do {
             let snapshot = try await bookmarkStore.renameFolder(id: id, newName: newName)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
             showToast("已重命名书签分组")
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "重命名分组失败：\(error.localizedDescription)"
         }
     }
@@ -147,10 +157,12 @@ extension AppState {
         guard let bookmarkStore else { return }
         do {
             let snapshot = try await bookmarkStore.deleteFolder(id: id, keepEntriesAtTopLevel: keepEntriesAtTopLevel)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
             showToast("已删除书签分组（原文档不受影响）")
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "删除分组失败：\(error.localizedDescription)"
         }
     }
@@ -159,21 +171,28 @@ extension AppState {
         guard let bookmarkStore else { return }
         do {
             let snapshot = try await bookmarkStore.reorderFolder(id: id, offset: offset)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "调整分组顺序失败：\(error.localizedDescription)"
         }
     }
 
-    func upsertBookmark(title: String, target: BookmarkEntry.Target, folderID: UUID?) async {
-        guard let bookmarkStore else { return }
+    @discardableResult
+    func upsertBookmark(title: String, target: BookmarkEntry.Target, folderID: UUID?) async -> Bool {
+        guard let bookmarkStore else { return false }
         do {
             let snapshot = try await bookmarkStore.upsertEntry(title: title, target: target, folderID: folderID)
+            guard self.bookmarkStore === bookmarkStore else { return false }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
+            return true
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return false }
             lastErrorMessage = "保存书签失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -183,30 +202,36 @@ extension AppState {
             ? suggestedBookmarkTitleForCurrentTab
             : title.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let tabID = activeTabID
         let folderLabel = folderID.map { folderPathLabel(for: $0) } ?? "书签栏顶层"
 
         switch activeTab?.kind {
         case .anchor(let id):
-            await upsertBookmark(title: finalTitle, target: .anchor(id), folderID: folderID)
+            guard await upsertBookmark(title: finalTitle, target: .anchor(id), folderID: folderID) else { return }
             showToast("已收藏到「\(folderLabel)」")
 
         case .dynamicView(let id):
-            await upsertBookmark(title: finalTitle, target: .dynamicView(id), folderID: folderID)
+            guard await upsertBookmark(title: finalTitle, target: .dynamicView(id), folderID: folderID) else { return }
             showToast("已收藏动态视图到「\(folderLabel)」")
 
         case .write:
-            let content = currentWritingDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let draft = draftText(forTab: tabID)
+            let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !content.isEmpty, let anchorStore else { return }
             let markdown = content.hasPrefix("# ") ? content : "# \(finalTitle)\n\n\(content)"
             do {
                 let doc = try await anchorStore.createAnchor(title: finalTitle, markdown: markdown, isLocked: true)
-                anchors = try await anchorStore.listAnchors()
+                let latestAnchors = try await anchorStore.listAnchors()
+                guard self.anchorStore === anchorStore else { return }
+                anchors = latestAnchors
                 anchorContents[doc.id] = markdown
-                updateDraft("", forTab: activeTabID)
-                await upsertBookmark(title: finalTitle, target: .anchor(doc.id), folderID: folderID)
+                if draftText(forTab: tabID) == draft { updateDraft("", forTab: tabID) }
+                guard await upsertBookmark(title: finalTitle, target: .anchor(doc.id), folderID: folderID),
+                      self.anchorStore === anchorStore else { return }
                 openAnchorTab(doc)
                 showToast("已存为受保护笔记并收藏到「\(folderLabel)」")
             } catch {
+                guard self.anchorStore === anchorStore else { return }
                 lastErrorMessage = "收藏失败：\(error.localizedDescription)"
             }
 
@@ -219,10 +244,12 @@ extension AppState {
         guard let bookmarkStore else { return }
         do {
             let snapshot = try await bookmarkStore.removeEntry(id: id)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
             showToast("已移出书签")
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "移出书签失败：\(error.localizedDescription)"
         }
     }
@@ -231,11 +258,13 @@ extension AppState {
         guard let bookmarkStore else { return }
         do {
             let snapshot = try await bookmarkStore.moveEntry(id: id, toFolderID: folderID)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
             let label = folderID.map { folderPathLabel(for: $0) } ?? "书签栏顶层"
             showToast("已移动到「\(label)」")
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "移动书签失败：\(error.localizedDescription)"
         }
     }
@@ -246,10 +275,12 @@ extension AppState {
         if bookmarkEntries.first(where: { $0.id == id })?.title == trimmed { return }
         do {
             let snapshot = try await bookmarkStore.renameEntry(id: id, newTitle: newTitle)
+            guard self.bookmarkStore === bookmarkStore else { return }
             bookmarkFolders = snapshot.folders
             bookmarkEntries = snapshot.entries
             if !silent { showToast("已更新书签名称") }
         } catch {
+            guard self.bookmarkStore === bookmarkStore else { return }
             lastErrorMessage = "重命名书签失败：\(error.localizedDescription)"
         }
     }

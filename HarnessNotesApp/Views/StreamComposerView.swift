@@ -3,7 +3,8 @@ import HarnessCore
 import SwiftUI
 
 /// 100% 纯粹写作主画布（「Main Pane 就放写作，其他不要放」）
-/// - 共用统一原生 Markdown 编辑器内核（实时语法隐藏、专注/打字机模式、浮动大纲、/ 斜杠命令、[[ 引用与 # 标签补全、选中悬浮工具条）
+/// - Source / Visual / 分屏：同一份草稿 Markdown（RStudio 风格）
+/// - Source：原生 AppKit Markdown 内核；Visual：WKWebView + Milkdown 富文本
 /// - 每个写作标签页拥有独立草稿与防丢自动暂存
 struct StreamComposerView: View {
     @Bindable var appState: AppState
@@ -12,6 +13,9 @@ struct StreamComposerView: View {
 
     @State private var selectedCharCount: Int = 0
     @State private var showAppearancePopover: Bool = false
+    @State private var isSubmitting = false
+    @State private var viewMode: EditorViewMode = .source
+    @State private var visualSession = VisualEditSession()
 
     private var draftBinding: Binding<String> {
         Binding(
@@ -30,70 +34,51 @@ struct StreamComposerView: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            MarkdownEditorView(
-                text: draftBinding,
-                placeholder: "开始写点什么…（/ 插入 · [[ 引用 · ⌥Tab 补全 · ⌘F 查找）",
-                isEditable: true,
-                autoFocus: true,
-                preferences: appState.editorPrefs,
-                completionSettings: appState.completionSettings,
-                topVerticalInset: 46,
-                wikiLinkSuggestions: appState.wikiLinkSuggestions,
-                tagSuggestions: appState.knownVaultTags,
-                resolveAssetURL: { appState.resolveAssetURL(for: $0) },
-                onCommandEnter: {
-                    commitToRawStream()
-                },
-                onImageDataReceived: { data, ext, insertAtCursor in
-                    Task {
-                        if let relPath = await appState.saveImageAsset(data: data, fileExtension: ext) {
-                            insertAtCursor("\n![image](\(relPath))\n")
-                        }
-                    }
-                },
-                onSelectionAIAction: { selectedText, action in
-                    Task {
-                        await appState.handleSelectionAIAction(
-                            selectedText: selectedText,
-                            action: action,
-                            anchorID: nil
-                        )
-                    }
-                },
-                onSelectionStatsChange: { count in
-                    selectedCharCount = count
-                },
-                onOpenWikiLink: { title in
-                    appState.openWikiLink(title: title)
-                },
-                onCloseOutline: {
-                    appState.updateEditorPrefs { $0.showOutline = false }
-                },
-                onRequestInlineCompletion: { prefix, suffix, manual, onPartial in
-                    await appState.requestInlineCompletion(
-                        prefix: prefix,
-                        suffix: suffix,
-                        documentTitle: nil,
-                        manualTrigger: manual,
-                        onPartial: onPartial
+            Group {
+                switch viewMode {
+                case .visual:
+                    VisualMarkdownCanvas(
+                        session: visualSession,
+                        markdown: draftBinding,
+                        horizontalPadding: 48,
+                        verticalPadding: 46,
+                        maxContentWidth: max(840, appState.editorPrefs.measureWidth + 100),
+                        resolveAssetURL: { appState.resolveAssetURL(for: $0) },
+                        saveImage: { await appState.saveImageAsset(data: $0, fileExtension: $1) },
+                        openWikiLink: { appState.openWikiLink(title: $0) },
+                        openDocument: { appState.openExternalMarkdownFile(at: $0) },
+                        showOutline: appState.editorPrefs.showOutline
                     )
-                },
-                authorshipTracker: appState.authorshipTracker(for: tabID),
-                authorshipRevision: appState.authorshipRevision,
-                onAuthorshipChange: { tracker in
-                    appState.storeAuthorshipTracker(tracker, for: tabID)
-                },
-                shouldSuppressAutoCompletion: {
-                    appState.shouldSuppressAutoInlineCompletion
-                },
-                onGhostActivityChange: { active in
-                    appState.setInlineGhostCompletionActive(active)
+                case .split:
+                    HSplitView {
+                        sourceEditor
+                            .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                        VisualMarkdownCanvas(
+                            session: visualSession,
+                            markdown: draftBinding,
+                            horizontalPadding: 28,
+                            verticalPadding: 36,
+                            maxContentWidth: 860,
+                            resolveAssetURL: { appState.resolveAssetURL(for: $0) },
+                            saveImage: { await appState.saveImageAsset(data: $0, fileExtension: $1) },
+                            openWikiLink: { appState.openWikiLink(title: $0) },
+                            openDocument: { appState.openExternalMarkdownFile(at: $0) },
+                            autoFocus: !visualSession.prefersSourceFocusInSplit
+                        )
+                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                case .source:
+                    sourceEditor
                 }
-            )
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(HarnessTheme.paperBackground)
 
             HStack(spacing: 10) {
+                EditorViewModePicker(mode: $viewMode) {
+                    visualSession.transferPosition(from: viewMode, to: $0)
+                }
+
                 AmbientRelatedNotesPill(appState: appState) { snippet in
                     let current = appState.draftText(forTab: tabID)
                     appState.updateDraft(current + snippet, forTab: tabID)
@@ -155,6 +140,17 @@ struct StreamComposerView: View {
                 .fixedSize()
                 .help("当前：\(appState.completionSettings.triggerMode.displayName)（\(appState.completionSettings.triggerMode.detailHint)）· ⌥Tab 随时手动触发")
 
+                Button {
+                    appState.toggleOutlineConsideringSuggestionsRail()
+                } label: {
+                    Image(systemName: "list.bullet.indent")
+                        .font(.system(size: 11))
+                        .foregroundStyle(appState.editorPrefs.showOutline ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("大纲")
+                .help("显示/隐藏文档大纲目录 (⌘⇧O)")
+
                 // 版式与专注模式快速按钮（Aa）
                 Button {
                     showAppearancePopover.toggle()
@@ -195,11 +191,12 @@ struct StreamComposerView: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+                    .disabled(isSubmitting)
 
                     Button {
                         commitToRawStream()
                     } label: {
-                        Text("存入随记 ⌘↩")
+                        Text(isSubmitting ? "保存中…" : "存入随记 ⌘↩")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 10)
@@ -208,6 +205,7 @@ struct StreamComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(isSubmitting)
                 } else {
                     Text("⌘↩ 存入随记 · / 快速插入 · [[ 引用笔记")
                         .font(.system(size: 11))
@@ -216,7 +214,7 @@ struct StreamComposerView: View {
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
-            .padding(.trailing, appState.editorPrefs.showOutline ? 206 : 0)
+            .padding(.trailing, appState.editorPrefs.showOutline && viewMode != .visual ? 206 : 0)
         }
         .onChange(of: appState.draftText(forTab: tabID)) { _, newValue in
             appState.scheduleAmbientRelatedNotesRefresh(for: newValue)
@@ -226,18 +224,89 @@ struct StreamComposerView: View {
         }
     }
 
+    private var sourceEditor: some View {
+        MarkdownEditorView(
+            text: draftBinding,
+            placeholder: "开始写点什么…（/ 插入 · [[ 引用 · ⌥Tab 补全 · ⌘F 查找）",
+            isEditable: true,
+            autoFocus: viewMode == .source || visualSession.prefersSourceFocusInSplit,
+            preferences: appState.editorPrefs,
+            completionSettings: appState.completionSettings,
+            topVerticalInset: 46,
+            wikiLinkSuggestions: appState.wikiLinkSuggestions,
+            tagSuggestions: appState.knownVaultTags,
+            resolveAssetURL: { appState.resolveAssetURL(for: $0) },
+            onCommandEnter: {
+                commitToRawStream()
+            },
+            onImageDataReceived: { data, ext, insertAtCursor in
+                Task {
+                    if let relPath = await appState.saveImageAsset(data: data, fileExtension: ext) {
+                        insertAtCursor("\n![image](\(relPath))\n")
+                    }
+                }
+            },
+            onSelectionAIAction: { selectedText, action in
+                Task {
+                    await appState.handleSelectionAIAction(
+                        selectedText: selectedText,
+                        action: action,
+                        anchorID: nil
+                    )
+                }
+            },
+            onSelectionStatsChange: { count in
+                selectedCharCount = count
+            },
+            onOpenWikiLink: { title in
+                appState.openWikiLink(title: title)
+            },
+            onCloseOutline: {
+                appState.updateEditorPrefs { $0.showOutline = false }
+            },
+            onRequestInlineCompletion: { prefix, suffix, manual, onPartial in
+                await appState.requestInlineCompletion(
+                    prefix: prefix,
+                    suffix: suffix,
+                    documentTitle: nil,
+                    manualTrigger: manual,
+                    onPartial: onPartial
+                )
+            },
+            authorshipTracker: appState.authorshipTracker(for: tabID),
+            authorshipRevision: appState.authorshipRevision,
+            onAuthorshipChange: { tracker in
+                appState.storeAuthorshipTracker(tracker, for: tabID)
+            },
+            shouldSuppressAutoCompletion: {
+                appState.shouldSuppressAutoInlineCompletion
+            },
+            onGhostActivityChange: { active in
+                appState.setInlineGhostCompletionActive(active)
+            },
+            onSourceCaretChange: { visualSession.sourceCaretOffset = $0 },
+            restoreCaretRequest: visualSession.sourceLocation,
+            editingSession: visualSession
+        )
+    }
+
     private func commitToRawStream() {
+        let draft = appState.draftText(forTab: tabID)
         let content = trimmedDraft
-        guard !content.isEmpty else { return }
-        appState.updateDraft("", forTab: tabID)
+        guard !isSubmitting, !content.isEmpty else { return }
+        isSubmitting = true
         Task {
-            await appState.capture(content: content, source: .quickCapture)
+            defer { isSubmitting = false }
+            if await appState.capture(content: content, source: .quickCapture), appState.draftText(forTab: tabID) == draft {
+                appState.updateDraft("", forTab: tabID)
+            }
         }
     }
 
     private func commitAsAnchor() {
+        let draft = appState.draftText(forTab: tabID)
         let content = trimmedDraft
-        guard !content.isEmpty else { return }
+        guard !isSubmitting, !content.isEmpty else { return }
         let firstLine = content
             .components(separatedBy: .newlines)
             .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }?
@@ -245,9 +314,13 @@ struct StreamComposerView: View {
             .trimmingCharacters(in: .whitespaces) ?? "新笔记"
         let title = String(firstLine.prefix(28))
         let markdown = content.hasPrefix("# ") ? content : "# \(title)\n\n\(content)"
-        appState.updateDraft("", forTab: tabID)
+        isSubmitting = true
         Task {
-            await appState.createNewAnchorDocument(title: title, content: markdown)
+            defer { isSubmitting = false }
+            if await appState.createNewAnchorDocument(title: title, content: markdown) != nil,
+               appState.draftText(forTab: tabID) == draft {
+                appState.updateDraft("", forTab: tabID)
+            }
         }
     }
 }

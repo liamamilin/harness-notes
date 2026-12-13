@@ -2,6 +2,11 @@ import AppKit
 import HarnessCore
 import SwiftUI
 
+private struct MCPClientCommand: Encodable {
+    var command: String
+    var args: [String]
+}
+
 struct SettingsView: View {
     @Bindable var appState: AppState
 
@@ -756,6 +761,13 @@ struct SettingsView: View {
                         Task { await appState.rebuildIndex() }
                     }
                 }
+                if appState.searchIndexNeedsRebuild {
+                    Text("索引暂不可用，当前按随记原文查找。可尝试重建索引。")
+                        .foregroundStyle(.secondary)
+                } else if appState.isSearchIndexTemporary {
+                    Text("磁盘索引暂不可用。本次使用临时索引，随记仍保存到资料库。")
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("跨设备同步友好模式") {
@@ -768,7 +780,7 @@ struct SettingsView: View {
                         }
                     )
                 )
-                Text("开启后，Vault 目录内只保留 100% 纯文本（JSONL / Markdown / YAML），放入 iCloud Drive、Git 或 Syncthing 同步时彻底避免 SQLite 锁冲突。")
+                Text("开启后，这台 Mac 会在本机缓存建索引。同步资料库时，可排除以前留在库里的索引文件 index.sqlite。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -791,33 +803,14 @@ struct SettingsView: View {
                 Text("暴露 6 项受控本地工具：混合检索、列出/只读笔记、追加不可变随记、以及向受保护笔记提交行内修改建议（严守安全阀，绝不直接覆写原文）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                HStack {
+                if let command = mcpClientCommand() {
                     Button("复制 MCP 客户端配置 JSON") {
-                        let pkgPath = URL(fileURLWithPath: #filePath)
-                            .deletingLastPathComponent() // Views
-                            .deletingLastPathComponent() // HarnessNotesApp
-                            .deletingLastPathComponent() // harness-notes
-                            .appendingPathComponent("Packages/HarnessCore")
-                            .path
-                        var args = ["run", "--package-path", pkgPath, "harness-mcp", "--vault", appState.vaultPath]
-                        if appState.useExternalCacheIndex {
-                            args.append("--external-cache-index")
-                        }
-                        let argsJSON = args.map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }.joined(separator: ", ")
-                        let snippet = """
-                        {
-                          "mcpServers": {
-                            "harness-notes": {
-                              "command": "swift",
-                              "args": [\(argsJSON)]
-                            }
-                          }
-                        }
-                        """
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(snippet, forType: .string)
-                        appState.showToast("已复制本地 MCP 配置 JSON")
+                        copyMCPConfiguration(command)
                     }
+                } else {
+                    Text("此应用包缺少 MCP 程序。请使用包含 MCP 的 HarnessNotes 安装包。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -828,6 +821,47 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func mcpClientCommand() -> MCPClientCommand? {
+        var args = ["--vault", appState.vaultPath]
+        if appState.useExternalCacheIndex {
+            args.append("--external-cache-index")
+        }
+
+        if let executable = Bundle.main.url(forAuxiliaryExecutable: "harness-mcp"),
+           FileManager.default.isExecutableFile(atPath: executable.path) {
+            return MCPClientCommand(command: executable.path, args: args)
+        }
+
+        #if DEBUG
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Packages/HarnessCore", isDirectory: true)
+        if FileManager.default.fileExists(atPath: package.appendingPathComponent("Package.swift").path) {
+            return MCPClientCommand(
+                command: "/usr/bin/swift",
+                args: ["run", "--package-path", package.path, "harness-mcp"] + args
+            )
+        }
+        #endif
+
+        return nil
+    }
+
+    private func copyMCPConfiguration(_ command: MCPClientCommand) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(["mcpServers": ["harness-notes": command]]) else {
+            appState.showToast("无法生成 MCP 配置 JSON")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let copied = pasteboard.setString(String(decoding: data, as: UTF8.self), forType: .string)
+        appState.showToast(copied ? "已复制本地 MCP 配置 JSON" : "无法写入剪贴板")
     }
 
     private func loadKeysFromKeychain() {

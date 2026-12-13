@@ -494,6 +494,9 @@ enum LiveMarkdownStyler {
         textView.selectedRanges = savedSelection
 
         // 按光标所在行类型精准同步 typingAttributes，消除代码块/引用行打字闪烁与标题换行粗体残留
+        let caretIsInScope = NSLocationInRange(safeCaretLoc, scopeRange)
+            || (safeCaretLoc == fullRange.length && NSMaxRange(scopeRange) == fullRange.length)
+        guard caretIsInScope else { return }
         if activeLineInCodeBlock {
             textView.typingAttributes = [
                 .font: monoFont,

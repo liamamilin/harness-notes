@@ -65,6 +65,7 @@ public struct AnchorDocument: Codable, Identifiable, Hashable, Sendable {
     public var updatedAt: Date
     /// 若由某条随记升级而来，记录源随记 ID 以便双向溯源与防重复创建
     public var sourceRawEntryID: UUID?
+    public var referenceRawEntryIDs: [UUID]?
 
     public init(
         id: UUID = UUID(),
@@ -72,7 +73,8 @@ public struct AnchorDocument: Codable, Identifiable, Hashable, Sendable {
         filePath: String,
         isLocked: Bool = true,
         updatedAt: Date = Date(),
-        sourceRawEntryID: UUID? = nil
+        sourceRawEntryID: UUID? = nil,
+        referenceRawEntryIDs: [UUID]? = nil
     ) {
         self.id = id
         self.title = title
@@ -80,6 +82,7 @@ public struct AnchorDocument: Codable, Identifiable, Hashable, Sendable {
         self.isLocked = isLocked
         self.updatedAt = updatedAt
         self.sourceRawEntryID = sourceRawEntryID
+        self.referenceRawEntryIDs = referenceRawEntryIDs
     }
 }
 
@@ -257,6 +260,7 @@ public struct ViewIntent: Codable, Identifiable, Hashable, Sendable {
     public var layoutHint: LayoutHint
     public var generatedMarkdown: String
     public var citedRawIDs: [UUID]
+    public var usedOfflineFallback: Bool?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -267,13 +271,15 @@ public struct ViewIntent: Codable, Identifiable, Hashable, Sendable {
         generatedMarkdown: String = "",
         citedRawIDs: [UUID] = [],
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        usedOfflineFallback: Bool? = nil
     ) {
         self.id = id
         self.query = query
         self.layoutHint = layoutHint
         self.generatedMarkdown = generatedMarkdown
         self.citedRawIDs = citedRawIDs
+        self.usedOfflineFallback = usedOfflineFallback
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

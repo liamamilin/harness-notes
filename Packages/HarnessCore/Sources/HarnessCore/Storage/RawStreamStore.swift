@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum RawStreamError: Error, LocalizedError, Sendable {
@@ -38,6 +39,15 @@ public actor RawStreamStore {
     /// 唯一写入入口：严格以 Append-Only 方式追加到 `raw/YYYY-MM.jsonl`
     @discardableResult
     public func append(_ entry: RawEntry) throws -> URL {
+        try append(entry, deduplicateByID: false).url
+    }
+
+    /// A retry of the same submission returns the original entry under the file lock.
+    public func appendOnce(_ entry: RawEntry) throws -> RawEntry {
+        try append(entry, deduplicateByID: true).entry
+    }
+
+    private func append(_ entry: RawEntry, deduplicateByID: Bool) throws -> (url: URL, entry: RawEntry) {
         let trimmed = entry.content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw RawStreamError.emptyContent
@@ -45,25 +55,28 @@ public actor RawStreamStore {
 
         try layout.ensureDirectoriesExist()
         let fileURL = monthFileURL(for: entry.createdAt)
-        let data = try encoder.encode(entry)
-        guard var line = String(data: data, encoding: .utf8) else {
-            throw RawStreamError.encodingFailed
-        }
-        line.append("\n")
-        guard let lineData = line.data(using: .utf8) else {
-            throw RawStreamError.encodingFailed
-        }
+        var line = try encoder.encode(entry)
+        line.append(0x0A)
 
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: fileURL.path) {
-            fm.createFile(atPath: fileURL.path, contents: lineData)
-        } else {
-            let handle = try FileHandle(forWritingTo: fileURL)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: lineData)
+        let descriptor = open(fileURL.path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o666)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        // App Intents、MCP 和桌面应用可能分别打开同一个月度文件。
+        guard flock(descriptor, LOCK_EX) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if deduplicateByID, let data = try handle.readToEnd(),
+           let existing = data.split(separator: 0x0A).lazy.compactMap({ try? self.decoder.decode(RawEntry.self, from: $0) })
+               .first(where: { $0.id == entry.id }) {
+            return (fileURL, existing)
         }
-        return fileURL
+        let end = try handle.seekToEnd()
+        if end > 0 {
+            try handle.seek(toOffset: end - 1)
+            // 追加前为一次中断留下的不完整行补分隔符，保留历史字节。
+            if try handle.read(upToCount: 1)?.first != 0x0A { line.insert(0x0A, at: 0) }
+        }
+        try handle.write(contentsOf: line)
+        return (fileURL, entry)
     }
 
     /// 读取全量原始记录，默认按时间倒序（最新在前）
@@ -84,6 +97,7 @@ public actor RawStreamStore {
             entries.append(contentsOf: fileEntries)
         }
 
+        entries = Self.uniqueEntries(entries)
         if newestFirst {
             entries.sort { $0.createdAt > $1.createdAt }
         } else {
@@ -98,7 +112,16 @@ public actor RawStreamStore {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return []
         }
-        return try parseJSONL(at: fileURL).sorted { $0.createdAt > $1.createdAt }
+        return try Self.uniqueEntries(parseJSONL(at: fileURL)).sorted { $0.createdAt > $1.createdAt }
+    }
+
+    /// Keep the newest version of each UUID, using the first record for equal timestamps.
+    static func uniqueEntries(_ entries: [RawEntry]) -> [RawEntry] {
+        let byID = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, next in
+            next.createdAt > first.createdAt ? next : first
+        })
+        var seen = Set<UUID>()
+        return entries.compactMap { seen.insert($0.id).inserted ? byID[$0.id] : nil }
     }
 
     /// 按 UUID 集合精确溯源读取原始记录
@@ -134,15 +157,9 @@ public actor RawStreamStore {
     }
 
     private func parseJSONL(at fileURL: URL) throws -> [RawEntry] {
-        let text = try String(contentsOf: fileURL, encoding: .utf8)
-        var results: [RawEntry] = []
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty, let data = line.data(using: .utf8) else { continue }
-            if let entry = try? decoder.decode(RawEntry.self, from: data) {
-                results.append(entry)
-            }
+        let contents = try Data(contentsOf: fileURL)
+        return contents.split(separator: 0x0A).compactMap { line in
+            try? decoder.decode(RawEntry.self, from: line)
         }
-        return results
     }
 }

@@ -122,7 +122,7 @@ struct AISidePanelView: View {
                     if appState.sidePanelMessages.isEmpty {
                         calmEmptyState
                     } else {
-                        LazyVStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 14) {
                             ForEach(appState.sidePanelMessages) { msg in
                                 messageRow(msg)
                                     .id(msg.id)
@@ -169,7 +169,7 @@ struct AISidePanelView: View {
                     // 1. 显式「正在共享当前页」胶囊 + 已添加的 @ 提及胶囊
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            if appState.shareActiveTabContext {
+                            if appState.aiAgentMode == .auto && appState.shareActiveTabContext {
                                 HStack(spacing: 5) {
                                     Image(systemName: "sparkles")
                                         .font(.system(size: 9.5, weight: .semibold))
@@ -192,7 +192,7 @@ struct AISidePanelView: View {
                                 .padding(.vertical, 4)
                                 .background(Color.accentColor.opacity(0.11), in: Capsule())
                                 .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.7))
-                            } else {
+                            } else if appState.aiAgentMode == .auto {
                                 Button {
                                     appState.shareActiveTabContext = true
                                 } label: {
@@ -240,8 +240,9 @@ struct AISidePanelView: View {
                     // 2. 多行输入框（支持输入 @ 添加笔记/标签/分组）
                     TextField(contextualPlaceholder, text: $appState.sidePanelInput, axis: .vertical)
                         .textFieldStyle(.plain)
-                        .lineLimit(1...5)
-                        .font(.system(size: 13))
+                        .lineLimit(2...5)
+                        .font(.system(size: 14))
+                        .frame(minHeight: 44, alignment: .topLeading)
                         .onSubmit {
                             appState.submitSidePanelMessage()
                         }
@@ -249,7 +250,9 @@ struct AISidePanelView: View {
                     // 3. 底部功能栏：左侧 `+` 快速附加，右侧 `自动/仅对话` 模式切换 + 发送
                     HStack(spacing: 8) {
                         Menu {
-                            let openTabs = appState.tabs.filter { $0.id != appState.activeTabID }
+                            let openTabs = appState.tabs.filter {
+                                appState.aiAgentMode == .chatOnly || $0.id != appState.activeTabID
+                            }
                             if !openTabs.isEmpty {
                                 Section("已打开标签页") {
                                     ForEach(openTabs) { tab in
@@ -315,15 +318,15 @@ struct AISidePanelView: View {
                                     appState.aiAgentMode = mode
                                 } label: {
                                     if appState.aiAgentMode == mode {
-                                        Label("\(mode.rawValue) · \(mode.subtitle)", systemImage: "checkmark")
+                                        Label(mode.title, systemImage: "checkmark")
                                     } else {
-                                        Text("\(mode.rawValue) · \(mode.subtitle)")
+                                        Text(mode.title)
                                     }
                                 }
                             }
                         } label: {
                             HStack(spacing: 3) {
-                                Text(appState.aiAgentMode.rawValue)
+                                Text(appState.aiAgentMode.title)
                                     .font(.system(size: 11, weight: .medium))
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 8.5, weight: .semibold))
@@ -335,7 +338,8 @@ struct AISidePanelView: View {
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
-                        .help(appState.aiAgentMode.subtitle)
+                        .disabled(appState.isSidePanelBusy)
+                        .accessibilityLabel("发送范围：\(appState.aiAgentMode.title)")
 
                         if appState.isSidePanelBusy {
                             Button {
@@ -364,6 +368,15 @@ struct AISidePanelView: View {
                             .help("发送 (↩)")
                         }
                     }
+
+                    let destination = "发送到 \(sendDestination)"
+                    let scope = appState.aiAgentMode == .auto ? "工作区、随记与工具" : "对话与手动引用"
+                    Text("\(destination) · \(scope)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help("\(destination) · \(appState.aiAgentMode.subtitle)")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -506,7 +519,7 @@ struct AISidePanelView: View {
     private var contextualPlaceholder: String {
         switch appState.aiAgentMode {
         case .chatOnly:
-            return "仅对话模式 · 输入 @ 添加笔记/分组…"
+            return "输入问题，或用 @ 手动引用笔记…"
         case .auto:
             switch appState.activeTab?.kind {
             case .anchor: return "提出修改建议，或输入 @ 添加参考笔记…"
@@ -514,6 +527,15 @@ struct AISidePanelView: View {
             default: return "输入 @ 添加笔记/分组，或直接吩咐 AI…"
             }
         }
+    }
+
+    private var sendDestination: String {
+        let config = appState.routerConfig
+        let route = config.reasoningRoute
+        let endpoint = URLComponents(string: config.baseURL(for: route.provider))
+        var destination = endpoint?.host ?? route.provider.displayName
+        if let port = endpoint?.port { destination += ":\(port)" }
+        return "\(destination) · \(route.model)"
     }
 
     private func messageRow(_ msg: AISidePanelMessage) -> some View {
@@ -531,6 +553,14 @@ struct AISidePanelView: View {
                                 .foregroundStyle(.primary.opacity(0.85))
                                 .lineLimit(2)
                             Spacer(minLength: 0)
+                            if let proposalID = trace.proposalID, appState.pendingProposal(proposalID) != nil {
+                                Button("查看修改建议") {
+                                    appState.openSuggestionReview(proposalID)
+                                }
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.accentColor)
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5.5)

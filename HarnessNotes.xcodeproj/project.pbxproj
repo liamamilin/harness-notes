@@ -10,6 +10,7 @@
 		AA0100012D00000100000001 /* HarnessNotesApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200012D00000100000001 /* HarnessNotesApp.swift */; };
 		AA0100022D00000100000001 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200022D00000100000001 /* AppState.swift */; };
 		AA0100032D00000100000001 /* QuickCapturePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200032D00000100000001 /* QuickCapturePanel.swift */; };
+		AA0100242D00000100000001 /* QuickCaptureSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200252D00000100000001 /* QuickCaptureSpeech.swift */; };
 		AA0100042D00000100000001 /* MarkdownEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200042D00000100000001 /* MarkdownEditorView.swift */; };
 		AA0100052D00000100000001 /* RootShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200052D00000100000001 /* RootShellView.swift */; };
 		AA0100062D00000100000001 /* StreamComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200062D00000100000001 /* StreamComposerView.swift */; };
@@ -40,7 +41,9 @@
 		AA0100212D00000100000001 /* NimbalystHunkInlineBlock.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200222D00000100000001 /* NimbalystHunkInlineBlock.swift */; };
 		AA0100222D00000100000001 /* AnchorHistorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200232D00000100000001 /* AnchorHistorySheet.swift */; };
 		AA0100232D00000100000001 /* AnchorProvenanceFooter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200242D00000100000001 /* AnchorProvenanceFooter.swift */; };
+		AA0100262D00000100000001 /* EditorViewMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0200262D00000100000001 /* EditorViewMode.swift */; };
 		AA01000B2D00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA02000B2D00000100000001 /* Assets.xcassets */; };
+		AA0100272D00000100000001 /* VisualResources in Resources */ = {isa = PBXBuildFile; fileRef = AA0200272D00000100000001 /* VisualResources */; };
 		AA01000C2D00000100000001 /* HarnessCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA0900012D00000100000001 /* HarnessCore */; };
 /* End PBXBuildFile section */
 
@@ -49,6 +52,7 @@
 		AA0200012D00000100000001 /* HarnessNotesApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessNotesApp.swift; sourceTree = "<group>"; };
 		AA0200022D00000100000001 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		AA0200032D00000100000001 /* QuickCapturePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickCapturePanel.swift; sourceTree = "<group>"; };
+		AA0200252D00000100000001 /* QuickCaptureSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickCaptureSpeech.swift; sourceTree = "<group>"; };
 		AA0200042D00000100000001 /* MarkdownEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownEditorView.swift; sourceTree = "<group>"; };
 		AA0200052D00000100000001 /* RootShellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootShellView.swift; sourceTree = "<group>"; };
 		AA0200062D00000100000001 /* StreamComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamComposerView.swift; sourceTree = "<group>"; };
@@ -79,7 +83,9 @@
 		AA0200222D00000100000001 /* NimbalystHunkInlineBlock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NimbalystHunkInlineBlock.swift; sourceTree = "<group>"; };
 		AA0200232D00000100000001 /* AnchorHistorySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnchorHistorySheet.swift; sourceTree = "<group>"; };
 		AA0200242D00000100000001 /* AnchorProvenanceFooter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnchorProvenanceFooter.swift; sourceTree = "<group>"; };
+		AA0200262D00000100000001 /* EditorViewMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorViewMode.swift; sourceTree = "<group>"; };
 		AA02000B2D00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AA0200272D00000100000001 /* VisualResources */ = {isa = PBXFileReference; lastKnownFileType = folder; path = VisualResources; sourceTree = "<group>"; };
 		AA02000C2D00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA02000D2D00000100000001 /* HarnessNotes.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = HarnessNotes.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -113,6 +119,7 @@
 				AA0400022D00000100000001 /* AppKit */,
 				AA0400032D00000100000001 /* Views */,
 				AA02000B2D00000100000001 /* Assets.xcassets */,
+				AA0200272D00000100000001 /* VisualResources */,
 				AA02000C2D00000100000001 /* Info.plist */,
 				AA02000D2D00000100000001 /* HarnessNotes.entitlements */,
 			);
@@ -137,6 +144,7 @@
 			isa = PBXGroup;
 			children = (
 				AA0200032D00000100000001 /* QuickCapturePanel.swift */,
+				AA0200252D00000100000001 /* QuickCaptureSpeech.swift */,
 				AA0200042D00000100000001 /* MarkdownEditorView.swift */,
 				AA0200142D00000100000001 /* LiveMarkdownStyler.swift */,
 				AA0400062D00000100000001 /* Editor */,
@@ -161,6 +169,7 @@
 				AA0200052D00000100000001 /* RootShellView.swift */,
 				AA0200062D00000100000001 /* StreamComposerView.swift */,
 				AA0200072D00000100000001 /* DynamicViewCanvas.swift */,
+				AA0200262D00000100000001 /* EditorViewMode.swift */,
 				AA0200082D00000100000001 /* AnchorReviewView.swift */,
 				AA0200092D00000100000001 /* PolicyConstitutionView.swift */,
 				AA02000A2D00000100000001 /* SettingsView.swift */,
@@ -261,6 +270,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA01000B2D00000100000001 /* Assets.xcassets in Resources */,
+				AA0100272D00000100000001 /* VisualResources in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -281,6 +291,7 @@
 				AA01001B2D00000100000001 /* AppState+HarnessTools.swift in Sources */,
 				AA01001C2D00000100000001 /* AppState+AnchorsAndGardening.swift in Sources */,
 				AA0100032D00000100000001 /* QuickCapturePanel.swift in Sources */,
+				AA0100242D00000100000001 /* QuickCaptureSpeech.swift in Sources */,
 				AA0100042D00000100000001 /* MarkdownEditorView.swift in Sources */,
 				AA01001D2D00000100000001 /* MarkdownTextViewRepresentable+Coordinator.swift in Sources */,
 				AA01001E2D00000100000001 /* HarnessTextView.swift in Sources */,
@@ -289,6 +300,7 @@
 				AA0100052D00000100000001 /* RootShellView.swift in Sources */,
 				AA0100062D00000100000001 /* StreamComposerView.swift in Sources */,
 				AA0100072D00000100000001 /* DynamicViewCanvas.swift in Sources */,
+				AA0100262D00000100000001 /* EditorViewMode.swift in Sources */,
 				AA0100082D00000100000001 /* AnchorReviewView.swift in Sources */,
 				AA0100212D00000100000001 /* NimbalystHunkInlineBlock.swift in Sources */,
 				AA0100222D00000100000001 /* AnchorHistorySheet.swift in Sources */,

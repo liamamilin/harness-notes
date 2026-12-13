@@ -148,29 +148,41 @@ public struct ModelRouterConfig: Codable, Equatable, Sendable {
         self.geminiEmbeddingModel = (try? c.decode(String.self, forKey: .geminiEmbeddingModel)) ?? "text-embedding-004"
     }
 
+    public func baseURL(for provider: ProviderKind) -> String {
+        switch provider {
+        case .openCodeGo: openCodeGoBaseURL
+        case .ollama: ollamaBaseURL
+        case .openAI: openAIBaseURL
+        case .anthropic: anthropicBaseURL
+        case .gemini: geminiBaseURL
+        case .openAICompatible: compatibleBaseURL
+        }
+    }
+
     public func makeLLMProvider(for route: ModelRouteTarget) -> any LLMProvider {
+        let baseURL = baseURL(for: route.provider)
         switch route.provider {
         case .openCodeGo:
             let key = KeychainStore.load(account: ProviderKind.openCodeGo.keychainAccount)
-            return OpenCodeGoProvider(baseURLString: openCodeGoBaseURL, apiKey: key)
+            return OpenCodeGoProvider(baseURLString: baseURL, apiKey: key)
         case .ollama:
-            return OllamaProvider(baseURLString: ollamaBaseURL, embeddingModel: ollamaEmbeddingModel)
+            return OllamaProvider(baseURLString: baseURL, embeddingModel: ollamaEmbeddingModel)
         case .openAI:
             let key = KeychainStore.load(account: ProviderKind.openAI.keychainAccount) ?? ""
-            return OpenAICompatibleProvider(providerName: "OpenAI", baseURLString: openAIBaseURL, apiKey: key, embeddingModel: openAIEmbeddingModel)
+            return OpenAICompatibleProvider(providerName: "OpenAI", baseURLString: baseURL, apiKey: key, embeddingModel: openAIEmbeddingModel)
         case .anthropic:
             let key = KeychainStore.load(account: ProviderKind.anthropic.keychainAccount) ?? ""
-            return AnthropicProvider(baseURLString: anthropicBaseURL, apiKey: key)
+            return AnthropicProvider(baseURLString: baseURL, apiKey: key)
         case .gemini:
             let key = KeychainStore.load(account: ProviderKind.gemini.keychainAccount) ?? ""
-            return GeminiProvider(baseURLString: geminiBaseURL, apiKey: key, embeddingModel: geminiEmbeddingModel)
+            return GeminiProvider(baseURLString: baseURL, apiKey: key, embeddingModel: geminiEmbeddingModel)
         case .openAICompatible:
             let keychainKey = KeychainStore.load(account: ProviderKind.openAICompatible.keychainAccount)
             let resolvedKey = compatibleBaseURL.lowercased().contains("deepseek")
                 ? DeepSeekKeyResolver.resolve(explicitKey: keychainKey)
                 : (keychainKey ?? "")
             let name = compatibleBaseURL.lowercased().contains("deepseek") ? "DeepSeek" : "OpenAI 兼容"
-            return OpenAICompatibleProvider(providerName: name, baseURLString: compatibleBaseURL, apiKey: resolvedKey, embeddingModel: openAIEmbeddingModel)
+            return OpenAICompatibleProvider(providerName: name, baseURLString: baseURL, apiKey: resolvedKey, embeddingModel: openAIEmbeddingModel)
         }
     }
 

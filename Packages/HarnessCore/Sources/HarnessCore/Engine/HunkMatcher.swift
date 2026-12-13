@@ -28,6 +28,7 @@ public enum HunkMatcher {
     ) -> String? {
         let quote = originalText.trimmingCharacters(in: .whitespacesAndNewlines)
         if quote.isEmpty {
+            guard !proposedText.isEmpty else { return document }
             return append(proposedText, afterParagraphIndex: paragraphIndex, to: document)
         }
         let ranges = matchRanges(of: quote, in: document)
@@ -43,7 +44,7 @@ public enum HunkMatcher {
         while search < document.endIndex,
               let range = document.range(of: quote, range: search..<document.endIndex) {
             ranges.append(range)
-            search = range.upperBound
+            search = document.index(after: range.lowerBound)
         }
         return ranges
     }

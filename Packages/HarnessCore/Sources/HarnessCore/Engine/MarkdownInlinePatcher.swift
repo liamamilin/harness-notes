@@ -177,8 +177,27 @@ public enum MarkdownInlinePatcher: Sendable {
         newLine: String
     ) -> String {
         var lines = markdown.components(separatedBy: "\n")
+        // 空文档：允许从 0 行起写
+        if lines.isEmpty || (lines.count == 1 && lines[0].isEmpty && lineIndex == 0) {
+            return newLine
+        }
         guard lines.indices.contains(lineIndex) else { return markdown }
         lines[lineIndex] = newLine
+        return lines.joined(separator: "\n")
+    }
+
+    /// 在指定行后插入一行（Visual 回车续写新段落）
+    public static func insertLineAfter(
+        in markdown: String,
+        lineIndex: Int,
+        newLine: String = ""
+    ) -> String {
+        var lines = markdown.components(separatedBy: "\n")
+        if lines.isEmpty {
+            return newLine.isEmpty ? "\n" : "\(newLine)"
+        }
+        let insertAt = min(max(lineIndex + 1, 0), lines.count)
+        lines.insert(newLine, at: insertAt)
         return lines.joined(separator: "\n")
     }
 
@@ -371,20 +390,49 @@ public enum MarkdownInlinePatcher: Sendable {
         """
     }
 
+    private static let protectedInlinePattern = try! NSRegularExpression(
+        pattern: #"(?<!`)(`+)([^`\n].*?)\1(?!`)|\[([^\]\n]+)\]\(([^)\s]+)\)"#
+    )
+
     private static func inlineMarkdownToHTML(_ text: String) -> String {
-        var s = escapeHTML(text)
+        let source = text as NSString
+        let matches = protectedInlinePattern.matches(in: text, range: NSRange(location: 0, length: source.length))
+        let protectedText = NSMutableString(string: text)
+        let marker = matches.isEmpty ? "" : UUID().uuidString
+        var replacements: [(placeholder: String, html: String)] = []
+        for (index, match) in matches.enumerated().reversed() {
+            let placeholder = "HARNESS\(marker)INLINE\(index)END"
+            let html: String
+            if match.range(at: 2).location != NSNotFound {
+                let code = escapeHTML(source.substring(with: match.range(at: 2)))
+                html = "<code style=\"background:#f3f4f6;padding:1px 4px;border-radius:3px;font-family:Menlo,monospace;font-size:0.9em;\">\(code)</code>"
+            } else {
+                let label = inlineMarkdownToHTML(source.substring(with: match.range(at: 3)))
+                let target = source.substring(with: match.range(at: 4))
+                if let url = URL(string: target), let scheme = url.scheme?.lowercased(),
+                   scheme == "mailto" || (["https", "http"].contains(scheme) && url.host?.isEmpty == false) {
+                    let href = escapeHTML(url.absoluteString)
+                    html = "<a href=\"\(href)\" style=\"color:#2563eb;text-decoration:none;\">\(label)</a>"
+                } else {
+                    html = label
+                }
+            }
+            protectedText.replaceCharacters(in: match.range, with: placeholder)
+            replacements.append((placeholder, html))
+        }
+        var s = escapeHTML(protectedText as String)
         // 还原 <br>
         s = s.replacingOccurrences(of: "&lt;br&gt;", with: "<br>")
         s = s.replacingOccurrences(of: "&lt;br/&gt;", with: "<br>")
         s = s.replacingOccurrences(of: "&lt;br /&gt;", with: "<br>")
-        // 行内代码
-        s = regexReplace(s, pattern: #"`([^`\n]+?)`"#, template: "<code style=\"background:#f3f4f6;padding:1px 4px;border-radius:3px;font-family:Menlo,monospace;font-size:0.9em;\">$1</code>")
-        // 粗体、斜体、删除线、高亮、链接
+        // 粗体、斜体、删除线、高亮
         s = regexReplace(s, pattern: #"\*\*([^\*\n]+?)\*\*"#, template: "<strong>$1</strong>")
         s = regexReplace(s, pattern: #"(?<!\*)\*([^\*\n]+?)\*(?!\*)"#, template: "<em>$1</em>")
         s = regexReplace(s, pattern: #"~~([^~\n]+?)~~"#, template: "<del>$1</del>")
         s = regexReplace(s, pattern: #"==([^=\n]+?)=="#, template: "<mark style=\"background:#fef08a;padding:0 2px;\">$1</mark>")
-        s = regexReplace(s, pattern: #"\[([^\]]+)\]\(([^)\s]+)\)"#, template: "<a href=\"$2\" style=\"color:#2563eb;text-decoration:none;\">$1</a>")
+        for replacement in replacements {
+            s = s.replacingOccurrences(of: replacement.placeholder, with: replacement.html)
+        }
         return s
     }
 
@@ -393,6 +441,8 @@ public enum MarkdownInlinePatcher: Sendable {
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
     }
 
     private static func regexReplace(_ text: String, pattern: String, template: String) -> String {

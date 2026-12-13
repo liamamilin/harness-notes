@@ -105,13 +105,13 @@ public actor PolicyStore {
             "",
             "review_cadence: \(escapeScalar(policy.reviewCadence))",
             "",
-            "clustering_rules:"
+            policy.clusteringRules.isEmpty ? "clustering_rules: []" : "clustering_rules:"
         ]
         for rule in policy.clusteringRules {
             lines.append("  - \(escapeScalar(rule))")
         }
         lines.append("")
-        lines.append("style_rules:")
+        lines.append(policy.styleRules.isEmpty ? "style_rules: []" : "style_rules:")
         for rule in policy.styleRules {
             lines.append("  - \(escapeScalar(rule))")
         }
@@ -120,8 +120,8 @@ public actor PolicyStore {
     }
 
     public static func parseYAML(_ yaml: String) -> UserPolicy {
-        var clustering: [String] = []
-        var style: [String] = []
+        var clustering: [String]?
+        var style: [String]?
         var cadence = "daily"
         var currentSection: String?
 
@@ -134,36 +134,44 @@ public actor PolicyStore {
                 cadence = unescapeScalar(value)
                 currentSection = nil
             } else if trimmed == "clustering_rules:" {
+                clustering = clustering ?? []
                 currentSection = "clustering"
             } else if trimmed == "style_rules:" {
+                style = style ?? []
                 currentSection = "style"
+            } else if trimmed == "clustering_rules: []" {
+                clustering = []
+                currentSection = nil
+            } else if trimmed == "style_rules: []" {
+                style = []
+                currentSection = nil
             } else if trimmed.hasPrefix("- ") {
                 let item = unescapeScalar(String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces))
                 if currentSection == "clustering" {
-                    clustering.append(item)
+                    clustering?.append(item)
                 } else if currentSection == "style" {
-                    style.append(item)
+                    style?.append(item)
                 }
             }
         }
 
         return UserPolicy(
-            clusteringRules: clustering.isEmpty ? UserPolicy().clusteringRules : clustering,
-            styleRules: style.isEmpty ? UserPolicy().styleRules : style,
+            clusteringRules: clustering ?? UserPolicy().clusteringRules,
+            styleRules: style ?? UserPolicy().styleRules,
             reviewCadence: cadence
         )
     }
 
     private static func escapeScalar(_ value: String) -> String {
-        let escaped = value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"\(escaped)\""
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
     }
 
     private static func unescapeScalar(_ value: String) -> String {
         var s = value
         if s.hasPrefix("\""), s.hasSuffix("\""), s.count >= 2 {
+            if let decoded = try? JSONDecoder().decode(String.self, from: Data(s.utf8)) { return decoded }
             s = String(s.dropFirst().dropLast())
             s = s.replacingOccurrences(of: "\\\"", with: "\"")
                 .replacingOccurrences(of: "\\\\", with: "\\")

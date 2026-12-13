@@ -5,13 +5,13 @@ import SwiftUI
 
 @MainActor
 final class AppTerminationDelegate: NSObject, NSApplicationDelegate {
-    var flush: (() async -> Void)?
+    var flush: (() async -> Bool)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let work = flush
         Task {
-            await work?()
-            sender.reply(toApplicationShouldTerminate: true)
+            let canQuit = await work?() ?? true
+            sender.reply(toApplicationShouldTerminate: canQuit)
         }
         return .terminateLater
     }
@@ -213,7 +213,7 @@ struct CaptureRawNoteIntent: AppIntent {
         let layout = HarnessShortcutsVaultHelper.currentLayout()
         try layout.ensureDirectoriesExist()
         let rawStore = try RawStreamStore(layout: layout)
-        let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+        let db = try DatabaseManager.openSearchIndex(at: layout.databaseFileURL).database
         let ingestion = IngestionActor(rawStore: rawStore, database: db)
         let embedder = AppleNLEmbeddingProvider()
         let entry = try await ingestion.ingest(
@@ -242,8 +242,9 @@ struct SearchHarnessVaultIntent: AppIntent {
         let layout = HarnessShortcutsVaultHelper.currentLayout()
         try layout.ensureDirectoriesExist()
         let rawStore = try RawStreamStore(layout: layout)
-        let db = try DatabaseManager(databaseURL: layout.databaseFileURL)
+        let db = try DatabaseManager.openSearchIndex(at: layout.databaseFileURL).database
         let ingestion = IngestionActor(rawStore: rawStore, database: db)
+        try await ingestion.warmIndex()
         let embedder = AppleNLEmbeddingProvider()
         let hits = try await ingestion.hybridSearch(
             query: cleaned,

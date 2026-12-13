@@ -32,14 +32,15 @@
 ## 快速构建与测试
 
 - **一键验证门禁（每次改动后必须全绿）**：
+  首次验证或更新前端依赖后，先运行 `npm --prefix EditorWeb ci`。
   ```bash
   ./scripts/verify.sh
   ```
-  依次执行 4 步，任一步失败即中止（`set -euo pipefail`）：
-  1. `swift test --package-path Packages/HarnessCore`：核心单元测试（当前基准：**44/44 通过**，其中 `HarnessCoreTests` 23 项 + `WorkspaceStateRegressionTests` 21 项 P0 工作区状态机回归）
-  2. `swift build --package-path Packages/HarnessCore --product harness-mcp`：编译本地 MCP Server
-  3. `harness-mcp` stdio JSON-RPC 冒烟：在临时 Vault 上发送 `initialize` + `tools/list`，断言返回合法 JSON 且声明全部 6 项工具（结束后自动清理临时目录）
-  4. `xcodebuild … -scheme HarnessNotes -configuration Debug build`：编译 macOS 应用
+  1. 运行 EditorWeb 测试，并重建到内存检查应用中的脚本和第三方声明是否最新。前端修改后运行 `npm --prefix EditorWeb run build` 更新产物。
+  2. `swift test --package-path Packages/HarnessCore` 运行核心行为与工作区回归测试。验收记录见 [成品交付账本](./docs/03_ROADMAP_AND_ACCEPTANCE.md#2-成品交付账本)。
+  3. `swift build --package-path Packages/HarnessCore --product harness-mcp` 编译本地 MCP Server。
+  4. 在临时 Vault 上发送 `initialize` 和 `tools/list`，检查 MCP 是否返回合法 JSON 以及全部 6 项工具。
+  5. `xcodebuild … -scheme HarnessNotes -configuration Debug build` 编译 macOS 应用。
 - **单独运行核心单元测试**：
   ```bash
   swift test --package-path Packages/HarnessCore
@@ -53,13 +54,17 @@
     -derivedDataPath /tmp/HarnessNotesDerivedData \
     build
   ```
-- **代码规模（可验证基准 · 2026-12-07）**：共 70 个 Swift 文件（`HarnessCore` 34 + `HarnessMCPServer` 1 + 测试 2 + `HarnessNotesApp` 33）
-  - `Packages/HarnessCore`：34 个核心源码文件（约 9.0k 行）+ `HarnessMCPServer` stdio 可执行入口 + 2 个测试文件（44 项 Swift Testing 用例）
-    - `Engine/`（11）：Agent / 补全 / 摄入 / 整理 / 视图编译，以及写作辅助纯逻辑（`TextAuthorshipTracker`、`ClipboardClippingFormatter`、`WikiLinkParser`、`MarkdownInlinePatcher`、`HunkMatcher`）
+- **构建完整本机验收包**：`./scripts/install_app.sh --package-only`。通过回归门禁后构建 Release，并把 `harness-mcp` 放进应用包。需安装时，正常退出旧版，再运行 `./scripts/install_app.sh`。
+- **连接 MCP 客户端**：将 HarnessNotes 放到日常使用的位置，在「设置 → 数据与同步」复制客户端配置。配置使用应用包内的 `harness-mcp` 和当前 Vault。移动应用或切换 Vault 后，重新复制配置。
+- **搬家或恢复**：复制整个 Vault 目录，在「设置 → 数据与同步」选择副本。书签、笔记历史与来源关系随目录保留。两处编辑发生冲突时，App 会保留草稿并提供另存入口。
+- **模型密钥**可在应用设置中保存到 Keychain。OpenCode Go 和 DeepSeek 也支持 `OPENCODE_API_KEY` 和 `DEEPSEEK_API_KEY`，或用 `OPENCODE_ENV_FILE` 和 `DEEPSEEK_ENV_FILE` 明确指定配置文件。默认配置文件分别为 `~/.opencode/.env` 和 `~/.harness-notes/.env`。
+- **代码规模（2026-12-13）**共有 73 个 Swift 文件，以及可视化编辑器源文件 `EditorWeb/` 和随 App 打包的 `HarnessNotesApp/VisualResources/`。
+  - `Packages/HarnessCore` 有 35 个核心源码文件、`HarnessMCPServer` stdio 入口和 2 个测试文件。
+    - `Engine/`（12）包含 Agent、补全、摄入、整理、视图编译和写作辅助。
     - `Storage/`（10）、`LLM/`（7）、`MCP/`（1）、`Models/`（1）
     - `Workspace/`（4）：无 UI 依赖的工作区状态机（标签页导航与关闭恢复、跨文档保存代次、外部 `.md` 原位读写、AI 流式请求代次闸门）
-  - `HarnessNotesApp`：33 个 Swift 源码文件（约 18.4k 行）
+  - `HarnessNotesApp` 有 35 个 Swift 源码文件。
     - 根目录（2）：`HarnessNotesApp.swift`（入口 / 菜单 / App Intents）、`AppState.swift`（数据模型、存储属性、HarnessCore 句柄与初始化）
     - `State/`（7）：按业务域拆分的 `AppState` 扩展（Bootstrap、Navigation、Bookmarks、Completion、AIAndTools、HarnessTools、AnchorsAndGardening）
-    - `AppKit/`（3）+ `AppKit/Editor/`（4）：`MarkdownEditorView` 封装、`LiveMarkdownStyler`、快速记录浮窗；`HarnessTextView` 本体 / 键盘输入 / 编辑原语与粘贴拖拽，以及编辑器 `Coordinator`
-    - `Views/`（14）+ `Views/Anchor/`（3）：SwiftUI 视图层；受保护笔记子视图 `NimbalystHunkInlineBlock`（行内修改建议块）、`AnchorHistorySheet`（版本历史弹窗）、`AnchorProvenanceFooter`（底部「来路」）
+    - `AppKit/`（4）和 `AppKit/Editor/`（4）实现 Markdown 源码编辑器、实时样式、快速记录浮窗和本机语音转写。
+    - `Views/`（15）和 `Views/Anchor/`（3）实现 SwiftUI 界面、可视化编辑器、行内修改建议、版本历史与来源。

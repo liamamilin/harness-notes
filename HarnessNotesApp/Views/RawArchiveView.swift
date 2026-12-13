@@ -232,7 +232,7 @@ private struct ArchiveRow: View {
     let matchKind: SearchMatchKind?
     let linkedAnchor: AnchorDocument?
     let isHighlighted: Bool
-    let resolveAssetURL: (String) -> URL
+    let resolveAssetURL: (String) -> URL?
     let onOpenDetail: () -> Void
     let onOpenLinkedAnchor: (AnchorDocument) -> Void
     let onPromoteToAnchor: () -> Void
@@ -352,7 +352,7 @@ private struct ArchiveRow: View {
 private struct RawEntryDetailSheet: View {
     let entry: RawEntry
     let linkedAnchor: AnchorDocument?
-    let resolveAssetURL: (String) -> URL
+    let resolveAssetURL: (String) -> URL?
     let onOpenLinkedAnchor: (AnchorDocument) -> Void
     let onPromoteToAnchor: () -> Void
     let onContinueWriting: () -> Void

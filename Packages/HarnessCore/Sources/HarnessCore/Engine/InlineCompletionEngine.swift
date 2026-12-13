@@ -389,6 +389,7 @@ public actor InlineCompletionCache {
         let model: String
         let memoryEnabled: Bool
         let prefixTail: String
+        let prefixCount: Int
         let suffixHead: String
         let completion: String
         var lastUsedAt: Date
@@ -414,6 +415,7 @@ public actor InlineCompletionCache {
         entries.removeAll { now.timeIntervalSince($0.lastUsedAt) > ttlSeconds }
 
         let pTail = String(prefix.suffix(300))
+        let prefixCount = prefix.count
         let sHead = String(suffix.prefix(80))
 
         // 1. 精确命中（删改后回到同一前文、或切换标签再回来）
@@ -423,6 +425,7 @@ public actor InlineCompletionCache {
                 && $0.memoryEnabled == memoryEnabled
                 && $0.suffixHead == sHead
                 && $0.prefixTail == pTail
+                && $0.prefixCount == prefixCount
         }) {
             entries[idx].lastUsedAt = now
             return entries[idx].completion
@@ -435,12 +438,14 @@ public actor InlineCompletionCache {
                   item.model == model,
                   item.memoryEnabled == memoryEnabled,
                   item.suffixHead == sHead,
-                  pTail.count > item.prefixTail.count,
-                  pTail.hasPrefix(item.prefixTail) else { continue }
+                  prefixCount > item.prefixCount else { continue }
 
-            let typedDelta = String(pTail.dropFirst(item.prefixTail.count))
-            if !typedDelta.isEmpty && item.completion.hasPrefix(typedDelta) {
-                let remaining = String(item.completion.dropFirst(typedDelta.count))
+            let deltaCount = prefixCount - item.prefixCount
+            guard deltaCount < item.completion.count,
+                  prefix.dropLast(deltaCount).suffix(300) == item.prefixTail else { continue }
+            let typedDelta = prefix.suffix(deltaCount)
+            if item.completion.hasPrefix(typedDelta) {
+                let remaining = String(item.completion.dropFirst(deltaCount))
                 if !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     entries[idx].lastUsedAt = now
                     return remaining
@@ -462,6 +467,7 @@ public actor InlineCompletionCache {
         let cleaned = completion
         guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let pTail = String(prefix.suffix(300))
+        let prefixCount = prefix.count
         let sHead = String(suffix.prefix(80))
         let now = Date()
 
@@ -471,12 +477,14 @@ public actor InlineCompletionCache {
                 && $0.memoryEnabled == memoryEnabled
                 && $0.suffixHead == sHead
                 && $0.prefixTail == pTail
+                && $0.prefixCount == prefixCount
         }
         entries.append(Entry(
             styleID: styleID,
             model: model,
             memoryEnabled: memoryEnabled,
             prefixTail: pTail,
+            prefixCount: prefixCount,
             suffixHead: sHead,
             completion: cleaned,
             lastUsedAt: now

@@ -2,9 +2,8 @@ import HarnessCore
 import SwiftUI
 
 /// 受保护笔记纸张 + 原文旁侧修改建议（Google Docs 风格） + 笔记版本历史（File History）
-/// - 打开笔记始终留在编辑态，不卸载编辑器、不丢光标
+/// - Source / Visual / 分屏：同一份 Markdown 真源（RStudio 风格）
 /// - 有待审建议时在正文对应段落轻高亮，同时在纸张右侧贴出建议卡片（支持逐条接受 / 编辑后再接受 / 拒绝、⌥↑/⌥↓ 跳转）
-/// - 「阅读」在同一张纸张上收起全部 Markdown 语法符号；「分屏预览」收入右上角菜单
 struct AnchorReviewView: View {
     @Bindable var appState: AppState
     @Environment(\.openSettings) private var openSettings
@@ -16,8 +15,8 @@ struct AnchorReviewView: View {
         case saving
     }
 
-    @State private var isReadingMode: Bool = false
-    @State private var showSplitPreview: Bool = false
+    @State private var viewMode: EditorViewMode = .source
+    @State private var visualSession = VisualEditSession()
     @State private var showSuggestionsRail: Bool = true
     @State private var draftContent: String = ""
     @State private var focusedHunkIndex: Int = 0
@@ -29,6 +28,7 @@ struct AnchorReviewView: View {
     @State private var autoSaveTask: Task<Void, Never>?
     @State private var selectedCharCount: Int = 0
     @State private var showAppearancePopover: Bool = false
+    @State private var isApplyingSuggestion = false
 
     private var anchor: AnchorDocument? {
         appState.anchors.first { $0.id == anchorID }
@@ -101,34 +101,39 @@ struct AnchorReviewView: View {
                 topStrip(anchor: anchor)
                 Rectangle().fill(HarnessTheme.hairline).frame(height: 1)
 
-                if showSplitPreview {
-                    HSplitView {
-                        editorWithSuggestionsArea(anchor: anchor)
-                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-                        ScrollView {
-                            RenderedMarkdownBlocks(
-                                markdown: draftContent,
-                                resolveAssetURL: { appState.resolveAssetURL(for: $0) },
-                                onToggleTaskLine: { lineIdx in
-                                    toggleAnchorTaskCheckbox(atLine: lineIdx)
-                                },
-                                onCopyCode: { code in
-                                    appState.copyMarkdownToPasteboard(code)
-                                },
-                                onMarkdownChange: { updated in
-                                    draftContent = updated
-                                }
-                            )
-                            .padding(.horizontal, 28)
-                            .padding(.vertical, 28)
-                            .frame(maxWidth: 860, alignment: .leading)
-                            .frame(maxWidth: .infinity)
+                if appState.anchorConflicts.contains(anchorID) {
+                    MarkdownConflictBanner {
+                        Task {
+                            guard await appState.exportAnchorConflictDraft(anchorID: anchorID) else { return }
+                            autoSaveTask?.cancel()
+                            draftContent = currentMarkdown
+                            saveState = .saved
                         }
-                        .background(HarnessTheme.paperBackground)
+                    }
+                }
+
+                switch viewMode {
+                case .split:
+                    HSplitView {
+                        editorWithSuggestionsArea(anchor: anchor, forceSource: true)
+                            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                        VisualMarkdownCanvas(
+                            session: visualSession,
+                            markdown: $draftContent,
+                            horizontalPadding: 28,
+                            verticalPadding: 28,
+                            maxContentWidth: 860,
+                            resolveAssetURL: { appState.resolveAssetURL(for: $0) },
+                            saveImage: { await appState.saveImageAsset(data: $0, fileExtension: $1) },
+                            openWikiLink: { appState.openWikiLink(title: $0) },
+                            openDocument: { appState.openExternalMarkdownFile(at: $0) },
+                            isEditable: !isApplyingSuggestion,
+                            autoFocus: !visualSession.prefersSourceFocusInSplit
+                        )
                         .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
                     }
-                } else {
-                    editorWithSuggestionsArea(anchor: anchor)
+                case .source, .visual:
+                    editorWithSuggestionsArea(anchor: anchor, forceSource: false)
                 }
             }
         }
@@ -142,7 +147,7 @@ struct AnchorReviewView: View {
                 initialSnapshots: snapshots,
                 onRestore: { snap in
                     showHistorySheet = false
-                    Task { await appState.restoreAnchorSnapshot(anchorID: anchorID, snapshotID: snap.id) }
+                    applySuggestion { await appState.restoreAnchorSnapshot(anchorID: anchorID, snapshotID: snap.id) }
                 },
                 onClose: { showHistorySheet = false }
             )
@@ -155,9 +160,10 @@ struct AnchorReviewView: View {
                 draftContent = currentMarkdown
                 saveState = .saved
             }
-            // 打开笔记始终留在编辑态；有待审建议时展开侧边建议栏（大纲自动临时让开，不改写用户偏好）
-            isReadingMode = false
-            showSuggestionsRail = !pendingPairs.isEmpty
+            // 打开笔记默认 Source；有待审建议时展开侧边建议栏（大纲自动临时让开，不改写用户偏好）
+            viewMode = .source
+            showSuggestionsRail = !pendingPairs.isEmpty && !appState.isAISidePanelEffectivelyVisible
+            openRequestedSuggestion()
             appState.activeSuggestionsRailAnchorID = isSuggestionsRailVisible ? anchorID : nil
             appState.scheduleAmbientRelatedNotesRefresh(for: draftContent, excludingAnchorID: anchorID)
         }
@@ -199,9 +205,11 @@ struct AnchorReviewView: View {
         }
         .onChange(of: pendingPairs.count) { oldCount, newCount in
             if newCount > oldCount {
-                showSuggestionsRail = true
                 focusedHunkIndex = 0
-                scrollToFocusedHunk()
+                if !appState.isAISidePanelEffectivelyVisible {
+                    showSuggestionsRail = true
+                    scrollToFocusedHunk()
+                }
             } else if newCount > 0 {
                 focusedHunkIndex = min(focusedHunkIndex, newCount - 1)
             } else if oldCount > 0 && newCount == 0 {
@@ -210,6 +218,9 @@ struct AnchorReviewView: View {
                     showSuggestionsRail = false
                 }
             }
+        }
+        .onChange(of: appState.suggestionReviewRequest?.token) { _, _ in
+            openRequestedSuggestion()
         }
         .onChange(of: isSuggestionsRailVisible) { _, visible in
             if visible {
@@ -237,12 +248,18 @@ struct AnchorReviewView: View {
     // MARK: - 编辑器 + 原文旁侧修改建议栏
 
     @ViewBuilder
-    private func editorWithSuggestionsArea(anchor: AnchorDocument) -> some View {
+    private func editorWithSuggestionsArea(anchor: AnchorDocument, forceSource: Bool) -> some View {
         let provenance = appState.anchorProvenance(for: anchorID)
+        let showVisual = !forceSource && viewMode == .visual
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                anchorEditorCanvas(anchor: anchor)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if showVisual {
+                    anchorVisualCanvas
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    anchorEditorCanvas(anchor: anchor)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 if !pendingPairs.isEmpty && showSuggestionsRail {
                     Rectangle().fill(HarnessTheme.hairline).frame(width: 1)
@@ -356,37 +373,36 @@ struct AnchorReviewView: View {
     }
 
     private func acceptSingleHunk(proposalID: UUID, hunkID: UUID, editedText: String?) {
-        Task {
-            if draftContent != currentMarkdown {
-                autoSaveTask?.cancel()
-                let ok = await appState.saveAnchorEdit(anchorID: anchorID, newContent: draftContent, isAutoSave: true)
-                if ok {
-                    saveState = .saved
-                }
-            }
+        applySuggestion {
             await appState.acceptHunk(
                 proposalID: proposalID,
                 hunkID: hunkID,
                 editedProposedText: editedText
             )
-            if let latest = appState.anchorContents[anchorID], draftContent != latest {
-                draftContent = latest
-                saveState = .saved
-            }
         }
     }
 
     private func acceptAllHunksPreservingCursor() {
+        applySuggestion { await appState.acceptAllPendingHunks(forAnchor: anchorID) }
+    }
+
+    private func applySuggestion(_ accept: @escaping () async -> Void) {
+        guard !isApplyingSuggestion else { return }
+        isApplyingSuggestion = true
+        let draft = draftContent
         Task {
-            if draftContent != currentMarkdown {
+            defer { isApplyingSuggestion = false }
+            if draft != currentMarkdown {
                 autoSaveTask?.cancel()
-                let ok = await appState.saveAnchorEdit(anchorID: anchorID, newContent: draftContent, isAutoSave: true)
-                if ok {
-                    saveState = .saved
+                guard await appState.saveAnchorEdit(anchorID: anchorID, newContent: draft, isAutoSave: true) else {
+                    saveState = .dirty
+                    return
                 }
+                saveState = .saved
             }
-            await appState.acceptAllPendingHunks(forAnchor: anchorID)
-            if let latest = appState.anchorContents[anchorID], draftContent != latest {
+            guard draftContent == draft, !appState.anchorConflicts.contains(anchorID) else { return }
+            await accept()
+            if draftContent == draft, let latest = appState.anchorContents[anchorID], latest != draft {
                 draftContent = latest
                 saveState = .saved
             }
@@ -399,6 +415,22 @@ struct AnchorReviewView: View {
         scrollTargetOffset = range.location
     }
 
+    private var anchorVisualCanvas: some View {
+        VisualMarkdownCanvas(
+            session: visualSession,
+            markdown: $draftContent,
+            horizontalPadding: 48,
+            verticalPadding: 34,
+            maxContentWidth: max(840, appState.editorPrefs.measureWidth + 100),
+            resolveAssetURL: { appState.resolveAssetURL(for: $0) },
+            saveImage: { await appState.saveImageAsset(data: $0, fileExtension: $1) },
+            openWikiLink: { appState.openWikiLink(title: $0) },
+            openDocument: { appState.openExternalMarkdownFile(at: $0) },
+            isEditable: !isApplyingSuggestion,
+            showOutline: effectiveEditorPrefs.showOutline
+        )
+    }
+
     // MARK: - 极细顶部控制条
 
     private func anchorEditorCanvas(anchor: AnchorDocument) -> some View {
@@ -406,8 +438,10 @@ struct AnchorReviewView: View {
             MarkdownEditorView(
                 text: $draftContent,
                 placeholder: "开始编辑受保护笔记…（/ 插入 · [[ 引用 · ⌥Tab 补全 · ⌘F 查找 · 自动保存）",
-                isEditable: !isReadingMode,
-                autoFocus: false,
+                // Source 与分屏左栏共用此画布：只要画布在显示就应可写。
+                // 不可写成 viewMode == .source，否则分屏（.split）左栏会被误禁。
+                isEditable: !isApplyingSuggestion,
+                autoFocus: viewMode == .source ? visualSession.sourceLocation != nil : visualSession.prefersSourceFocusInSplit,
                 preferences: effectiveEditorPrefs,
                 completionSettings: appState.completionSettings,
                 topVerticalInset: 36,
@@ -443,9 +477,9 @@ struct AnchorReviewView: View {
                     appState.openWikiLink(title: title)
                 },
                 onReadOnlyDoubleClick: {
-                    guard isReadingMode else { return }
+                    guard viewMode == .visual else { return }
                     withAnimation(.easeOut(duration: 0.14)) {
-                        isReadingMode = false
+                        viewMode = .source
                     }
                 },
                 onCloseOutline: {
@@ -465,7 +499,7 @@ struct AnchorReviewView: View {
                 onAuthorshipChange: { tracker in
                     appState.storeAuthorshipTracker(tracker, for: anchorID)
                 },
-                hideAllSyntax: isReadingMode,
+                hideAllSyntax: false,
                 suggestionHighlightRanges: suggestionHighlightRanges,
                 focusedSuggestionRange: focusedSuggestionRange,
                 scrollToOffsetRequest: scrollToOffsetRequest,
@@ -474,7 +508,10 @@ struct AnchorReviewView: View {
                 },
                 onGhostActivityChange: { active in
                     appState.setInlineGhostCompletionActive(active)
-                }
+                },
+                onSourceCaretChange: { visualSession.sourceCaretOffset = $0 },
+                restoreCaretRequest: visualSession.sourceLocation,
+                editingSession: visualSession
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(HarnessTheme.paperBackground)
@@ -556,19 +593,6 @@ struct AnchorReviewView: View {
             .padding(.vertical, 12)
             .padding(.trailing, effectiveEditorPrefs.showOutline ? 206 : 0)
         }
-    }
-
-    private func toggleAnchorTaskCheckbox(atLine index: Int) {
-        var lines = draftContent.components(separatedBy: "\n")
-        guard lines.indices.contains(index) else { return }
-        if let r = lines[index].range(of: "[ ]") {
-            lines[index].replaceSubrange(r, with: "[x]")
-        } else if let r = lines[index].range(of: "[x]") ?? lines[index].range(of: "[X]") {
-            lines[index].replaceSubrange(r, with: "[ ]")
-        } else {
-            return
-        }
-        draftContent = lines.joined(separator: "\n")
     }
 
     private func topStrip(anchor: AnchorDocument) -> some View {
@@ -693,26 +717,9 @@ struct AnchorReviewView: View {
                 WritingAppearancePopover(appState: appState)
             }
 
-            // 阅读态开关（同一张纸张收起全部语法符号，不换页）
-            Button {
-                isReadingMode.toggle()
-            } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: isReadingMode ? "pencil" : "book")
-                        .font(.system(size: 10.5))
-                    Text(isReadingMode ? "返回编辑" : "阅读")
-                        .font(.system(size: 11.5))
-                }
-                .foregroundStyle(isReadingMode ? Color.accentColor : .secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2.5)
-                .background(
-                    isReadingMode ? Color.accentColor.opacity(0.1) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                )
+            EditorViewModePicker(mode: $viewMode) {
+                visualSession.transferPosition(from: viewMode, to: $0)
             }
-            .buttonStyle(.plain)
-            .help(isReadingMode ? "恢复编辑并显示光标行语法符号" : "在当前纸张收起全部语法符号，安静阅读")
 
             // 版本历史（File History）
             Button {
@@ -732,10 +739,8 @@ struct AnchorReviewView: View {
             .buttonStyle(.plain)
             .help("查看笔记历史版本并随时回滚")
 
-            // 更多菜单：分屏预览、导出与复制（把分屏收进菜单，不再占日常四档）
+            // 更多菜单：导出与复制
             Menu {
-                Toggle("分屏渲染预览（含 Mermaid 图表）", isOn: $showSplitPreview)
-                Divider()
                 Button("复制 Markdown") {
                     appState.copyMarkdownToPasteboard(draftContent)
                 }
@@ -752,36 +757,34 @@ struct AnchorReviewView: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(showSplitPreview ? Color.accentColor : .secondary)
+                    .foregroundStyle(.secondary)
             }
             .menuStyle(.borderlessButton)
-            .help("分屏预览、复制或导出 Markdown")
+            .help("复制或导出 Markdown")
 
-            if !isReadingMode {
-                HStack(spacing: 8) {
-                    Group {
-                        switch saveState {
-                        case .saved:
-                            Text("已保存")
-                                .foregroundStyle(.quaternary)
-                        case .dirty:
-                            Text("编辑中…")
-                                .foregroundStyle(.tertiary)
-                        case .saving:
-                            Text("保存中…")
-                                .foregroundStyle(.secondary)
-                        }
+            HStack(spacing: 8) {
+                Group {
+                    switch saveState {
+                    case .saved:
+                        Text("已保存")
+                            .foregroundStyle(.quaternary)
+                    case .dirty:
+                        Text("编辑中…")
+                            .foregroundStyle(.tertiary)
+                    case .saving:
+                        Text("保存中…")
+                            .foregroundStyle(.secondary)
                     }
-                    .font(.system(size: 11))
-
-                    Button("保存 ⌘S") {
-                        saveNow(isAutoSave: false)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(saveState == .dirty ? .primary : .secondary)
-                    .keyboardShortcut("s", modifiers: .command)
                 }
+                .font(.system(size: 11))
+
+                Button("保存 ⌘S") {
+                    saveNow(isAutoSave: false)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(saveState == .dirty ? .primary : .secondary)
+                .keyboardShortcut("s", modifiers: .command)
             }
         }
         .padding(.horizontal, 24)
@@ -815,6 +818,16 @@ struct AnchorReviewView: View {
         guard !pendingPairs.isEmpty else { return }
         showSuggestionsRail = true
         focusedHunkIndex = (focusedHunkIndex + delta + pendingPairs.count) % pendingPairs.count
+        scrollToFocusedHunk()
+    }
+
+    private func openRequestedSuggestion() {
+        guard let request = appState.suggestionReviewRequest,
+              let index = pendingPairs.firstIndex(where: { $0.proposal.id == request.proposalID }) else { return }
+        appState.suggestionReviewRequest = nil
+        if viewMode == .visual { viewMode = .source }
+        showSuggestionsRail = true
+        focusedHunkIndex = index
         scrollToFocusedHunk()
     }
 }

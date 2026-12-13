@@ -13,13 +13,17 @@ EXPECTED_MCP_TOOLS=(
   list_recent_raw
 )
 
-echo "==> [1/4] swift test (HarnessCore)"
+echo "==> [1/5] EditorWeb tests and generated resources"
+npm --prefix EditorWeb test
+npm --prefix EditorWeb run build -- --check
+
+echo "==> [2/5] swift test (HarnessCore)"
 swift test --package-path Packages/HarnessCore
 
-echo "==> [2/4] swift build harness-mcp"
+echo "==> [3/5] swift build harness-mcp"
 swift build --package-path Packages/HarnessCore --product harness-mcp
 
-echo "==> [3/4] harness-mcp stdio JSON-RPC smoke test"
+echo "==> [4/5] harness-mcp stdio JSON-RPC smoke test"
 # .build/debug may hold a stale binary from an older build system; ask SwiftPM for the live path.
 MCP_BIN="$(swift build --package-path Packages/HarnessCore --show-bin-path)/harness-mcp"
 [[ -x "$MCP_BIN" ]] || { echo "harness-mcp binary not found: $MCP_BIN" >&2; exit 1; }
@@ -45,7 +49,7 @@ for tool in "${EXPECTED_MCP_TOOLS[@]}"; do
 done
 echo "harness-mcp smoke OK: $(echo "$MCP_OUTPUT" | jq -sr 'map(select(.id == 1)) | .[0].result.serverInfo | "\(.name) \(.version)"'), tools: $(echo "$MCP_TOOL_NAMES" | paste -sd ',' -)"
 
-echo "==> [4/4] xcodebuild HarnessNotes (Debug)"
+echo "==> [5/5] xcodebuild HarnessNotes (Debug)"
 xcodebuild -project HarnessNotes.xcodeproj \
   -scheme HarnessNotes \
   -configuration Debug \

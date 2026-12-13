@@ -6,7 +6,6 @@ import Foundation
 public actor MCPServerEngine {
     public let layout: VaultLayout
     private let rawStore: RawStreamStore
-    private let database: DatabaseManager
     private let anchorStore: AnchorStore
     private let policyStore: PolicyStore
     private let ingestion: IngestionActor
@@ -16,7 +15,7 @@ public actor MCPServerEngine {
         try layout.ensureDirectoriesExist()
         self.layout = layout
         self.rawStore = try RawStreamStore(layout: layout)
-        self.database = try DatabaseManager(databaseURL: layout.databaseFileURL)
+        let database = try DatabaseManager.openSearchIndex(at: layout.databaseFileURL).database
         self.anchorStore = try AnchorStore(layout: layout)
         self.policyStore = try PolicyStore(layout: layout)
         self.ingestion = IngestionActor(rawStore: rawStore, database: database)
@@ -25,11 +24,7 @@ public actor MCPServerEngine {
 
     /// 启动时确保 SQLite FTS 索引与不可变 raw/*.jsonl 同步
     public func warmIndex() async throws {
-        let count = try await database.countEntries()
-        let rawEntries = try await rawStore.readAll()
-        if count < rawEntries.count {
-            _ = try await ingestion.syncIndexFromRawStream()
-        }
+        try await ingestion.warmIndex()
     }
 
     /// 处理单条 JSON-RPC 2.0 请求；Notification 类消息返回 nil
@@ -232,7 +227,7 @@ public actor MCPServerEngine {
             case "list_recent_raw":
                 let limit = min(50, max(1, (arguments["limit"] as? Int) ?? 15))
                 let entries = try await rawStore.readAll()
-                let recent = Array(entries.suffix(limit).reversed())
+                let recent = entries.prefix(limit)
                 if recent.isEmpty {
                     return Self.toolSuccess("当前暂无随记记录。")
                 }

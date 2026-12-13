@@ -15,6 +15,7 @@ extension MarkdownTextViewRepresentable {
         var lastSuggestionHighlightRanges: [NSRange] = []
         var lastFocusedSuggestionRange: NSRange? = nil
         var lastScrollRequestID: Int = -1
+        var lastCaretRequestID: UUID?
         private var lastReportedCaretOffset: Int = -1
         private var isSlashActive: Bool = false
         private var isCompletionActive: Bool = false
@@ -105,6 +106,10 @@ extension MarkdownTextViewRepresentable {
             }
 
             parent.text = newString
+            let event = NSApp.currentEvent
+            let typing = event?.type == .keyDown && event?.modifierFlags.contains(.command) == false
+                && abs(nsPrev.length - nsNew.length) <= 2
+            parent.editingSession?.recordEdit(before: previousString, after: newString, isSource: true, typing: typing)
             textView.authorshipTracker.clamp(to: nsNew.length)
             let previousFocusRange = Self.remapRange(
                 lastActiveFocusRange,
@@ -131,7 +136,7 @@ extension MarkdownTextViewRepresentable {
             textView.needsDisplay = true
             textView.centerCaretIfTypewriterMode()
             let caretLoc = textView.selectedRange().location
-            if parent.preferences.showOutline, caretLoc != lastReportedCaretOffset {
+            if (parent.preferences.showOutline || parent.editingSession != nil), caretLoc != lastReportedCaretOffset {
                 lastReportedCaretOffset = caretLoc
                 parent.onCaretOffsetChange(caretLoc)
             }
@@ -171,7 +176,7 @@ extension MarkdownTextViewRepresentable {
             if !textView.ghostText.isEmpty && (sel.length > 0 || sel.location != textView.ghostAnchorOffset) {
                 textView.clearGhostText()
             }
-            if parent.preferences.showOutline, sel.location != lastReportedCaretOffset {
+            if (parent.preferences.showOutline || parent.editingSession != nil), sel.location != lastReportedCaretOffset {
                 lastReportedCaretOffset = sel.location
                 parent.onCaretOffsetChange(sel.location)
             }
@@ -202,17 +207,34 @@ extension MarkdownTextViewRepresentable {
                 }()
 
                 if needsSyntaxRefresh {
+                    let previousLine = lastActiveLineRange
+                    let previousFocus = lastActiveFocusRange
                     lastActiveLineRange = lineRange
                     lastActiveFocusRange = focusRange
-                    LiveMarkdownStyler.apply(
-                        to: textView,
-                        preferences: parent.preferences,
-                        activeSelection: safeRange,
-                        authorshipSpans: textView.authorshipTracker.spans,
-                        hideAllSyntax: parent.hideAllSyntax,
-                        suggestionHighlightRanges: parent.suggestionHighlightRanges,
-                        focusedSuggestionRange: parent.focusedSuggestionRange
-                    )
+                    let changedLines = [previousLine, lineRange].filter {
+                        $0.location != NSNotFound && $0.length > 0 && NSMaxRange($0) <= ns.length
+                    }
+                    var styleRanges: [NSRange?] = [nil]
+                    if lineRange.length > 0, let expanded = Self.expandingOverlappingCodeBlocks(changedLines, in: ns) {
+                        styleRanges = expanded.map(Optional.some)
+                    }
+                    if styleRanges.count == 2, let first = styleRanges[0], let second = styleRanges[1],
+                       NSIntersectionRange(first, second).length > 0 {
+                        styleRanges = [NSUnionRange(first, second)]
+                    }
+                    for (index, range) in styleRanges.enumerated() {
+                        LiveMarkdownStyler.apply(
+                            to: textView,
+                            preferences: parent.preferences,
+                            activeSelection: safeRange,
+                            authorshipSpans: textView.authorshipTracker.spans,
+                            hideAllSyntax: parent.hideAllSyntax,
+                            suggestionHighlightRanges: parent.suggestionHighlightRanges,
+                            focusedSuggestionRange: parent.focusedSuggestionRange,
+                            targetRange: range,
+                            oldActiveFocusRange: focusChanged && index == styleRanges.count - 1 ? previousFocus : nil
+                        )
+                    }
                 } else if focusChanged {
                     let previousFocus = lastActiveFocusRange
                     lastActiveLineRange = lineRange
@@ -388,17 +410,25 @@ extension MarkdownTextViewRepresentable {
                 dirty = NSUnionRange(dirty, oldLineNow)
             }
 
-            // 4. 轻量扫描围栏代码块边界：若 dirty 落在某个围栏块内，扩展为重排整个围栏块
+            guard let styledRange = expandingOverlappingCodeBlocks([dirty], in: nsNew)?.first,
+                  styledRange.length < (newLen * 3) / 4 else { return nil }
+            return styledRange
+        }
+
+        /// An incremental styling pass must begin at the opening fence to recover the block's language and comment state.
+        private static func expandingOverlappingCodeBlocks(_ lineRanges: [NSRange], in text: NSString) -> [NSRange]? {
+            guard text.range(of: "```").location != NSNotFound else { return lineRanges }
+            var ranges = lineRanges
             var cursor = 0
             var openFenceStart: Int? = nil
-            while cursor < newLen {
-                let lineRange = nsNew.lineRange(for: NSRange(location: cursor, length: 0))
-                let trimmed = nsNew.substring(with: lineRange).trimmingCharacters(in: .whitespacesAndNewlines)
+            while cursor < text.length {
+                let lineRange = text.lineRange(for: NSRange(location: cursor, length: 0))
+                let trimmed = text.substring(with: lineRange).trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.hasPrefix("```") {
                     if let start = openFenceStart {
                         let blockRange = NSRange(location: start, length: NSMaxRange(lineRange) - start)
-                        if NSIntersectionRange(dirty, blockRange).length > 0 {
-                            dirty = NSUnionRange(dirty, blockRange)
+                        for index in ranges.indices where NSIntersectionRange(ranges[index], blockRange).length > 0 {
+                            ranges[index] = NSUnionRange(ranges[index], blockRange)
                         }
                         openFenceStart = nil
                     } else {
@@ -408,16 +438,10 @@ extension MarkdownTextViewRepresentable {
                 cursor = NSMaxRange(lineRange)
             }
 
-            // 若存在未闭合围栏且 dirty 位于其后，安全回退全篇重排
-            if let unclosedStart = openFenceStart, NSMaxRange(dirty) > unclosedStart {
+            if let unclosedStart = openFenceStart, ranges.contains(where: { NSMaxRange($0) > unclosedStart }) {
                 return nil
             }
-
-            // 脏区已接近全文时直接走全篇
-            if dirty.length >= (newLen * 3) / 4 {
-                return nil
-            }
-            return dirty
+            return ranges
         }
 
         private static func lineMayContainCollapsibleSyntax(in ns: NSString, range: NSRange) -> Bool {

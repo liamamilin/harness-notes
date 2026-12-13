@@ -75,7 +75,7 @@ struct GardeningHubView: View {
                         .font(.title2.weight(.semibold))
                     if appState.isGardeningRunning {
                         ProgressView().controlSize(.small)
-                        Text("整理中…")
+                        Text(appState.gardeningStage?.displayName ?? "准备整理…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -98,15 +98,21 @@ struct GardeningHubView: View {
             .disabled(appState.isGardeningRunning || appState.entries.isEmpty)
             .help("基于全部历史随记重新生成自动主题与思考提醒（绝不改动随记、笔记与书签）")
 
-            Button {
-                Task { await appState.runGardeningNow(trigger: "manual") }
-            } label: {
-                Label("立即整理", systemImage: "sparkles")
-                    .font(.system(size: 12, weight: .medium))
+            if appState.isGardeningRunning {
+                Button("停止整理", action: appState.cancelGardening)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            } else {
+                Button {
+                    Task { await appState.runGardeningNow(trigger: "manual") }
+                } label: {
+                    Label("立即整理", systemImage: "sparkles")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(appState.entries.isEmpty)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(appState.isGardeningRunning || appState.entries.isEmpty)
         }
     }
 

@@ -6,6 +6,14 @@ import SwiftUI
 
 @MainActor
 final class HarnessTextView: NSTextView {
+    weak var editingSession: VisualEditSession?
+
+    override func becomeFirstResponder() -> Bool {
+        let focused = super.becomeFirstResponder()
+        if focused { editingSession?.sourceDidFocus() }
+        return focused
+    }
+
     var placeholderText: String = ""
     var preferences: EditorPreferences = EditorPreferences()
     var topVerticalInset: CGFloat = 36

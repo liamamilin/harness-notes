@@ -52,6 +52,13 @@ struct AISidePanelMessage: Identifiable, Hashable, Codable {
         case systemNotice
     }
 
+    struct UserRequest: Hashable, Codable {
+        let prompt: String
+        let mentions: [AIMentionTarget]
+        let referencedTabIDs: Set<UUID>
+        let anchorID: UUID?
+    }
+
     let id: UUID
     let sender: Sender
     var text: String
@@ -60,6 +67,8 @@ struct AISidePanelMessage: Identifiable, Hashable, Codable {
     var promotableIntentQuery: String?
     var citedEntries: [RawEntry]
     var toolTraces: [AgentToolTrace]
+    let userRequest: UserRequest?
+    let contextMode: AIAgentMode?
 
     init(
         id: UUID = UUID(),
@@ -69,7 +78,9 @@ struct AISidePanelMessage: Identifiable, Hashable, Codable {
         promotableRule: String? = nil,
         promotableIntentQuery: String? = nil,
         citedEntries: [RawEntry] = [],
-        toolTraces: [AgentToolTrace] = []
+        toolTraces: [AgentToolTrace] = [],
+        userRequest: UserRequest? = nil,
+        contextMode: AIAgentMode? = nil
     ) {
         self.id = id
         self.sender = sender
@@ -79,6 +90,8 @@ struct AISidePanelMessage: Identifiable, Hashable, Codable {
         self.promotableIntentQuery = promotableIntentQuery
         self.citedEntries = citedEntries
         self.toolTraces = toolTraces
+        self.userRequest = userRequest
+        self.contextMode = contextMode
     }
 }
 
@@ -104,10 +117,17 @@ enum AIAgentMode: String, CaseIterable, Identifiable, Codable {
 
     var id: String { rawValue }
 
+    var title: String {
+        switch self {
+        case .auto: "自动"
+        case .chatOnly: "仅对话与手动引用"
+        }
+    }
+
     var subtitle: String {
         switch self {
-        case .auto: return "可自主打开/编辑/归类文档"
-        case .chatOnly: return "纯思考讨论，不操作界面"
+        case .auto: "附带工作区及相关随记，可调用笔记工具"
+        case .chatOnly: "发送近期提问、此模式的回复及手动引用"
         }
     }
 }
@@ -344,6 +364,8 @@ final class AppState {
 
     // MARK: - 悬浮命令栏 (⌘K) & 书签系统（分组 + 收藏条目）
     var showCommandPalette: Bool = false
+    @ObservationIgnored weak var commandPalettePreviousResponder: NSView?
+    @ObservationIgnored var commandPaletteOriginTab: UUID?
     var commandPaletteQuery: String = ""
     var commandPaletteHits: [SearchHit] = []
     var showBookmarkPopover: Bool = false
@@ -357,6 +379,7 @@ final class AppState {
     /// 当前正展开右侧修改建议栏的笔记 ID（用于让 ⌘⇧O 与 Aa 大纲开关与建议栏协调，且避免切标签时 onDisappear 竞态）
     var activeSuggestionsRailAnchorID: UUID? = nil
     var dismissSuggestionsRailNonce: Int = 0
+    var suggestionReviewRequest: (proposalID: UUID, token: UUID)?
 
     var isActiveAnchorSuggestionsRailOpen: Bool {
         guard let id = activeSuggestionsRailAnchorID,
@@ -475,7 +498,10 @@ final class AppState {
 
     var shareActiveTabContext: Bool = true
     var attachedMentions: [AIMentionTarget] = []
-    var aiAgentMode: AIAgentMode = .auto
+    var aiAgentMode: AIAgentMode = UserDefaults.standard.string(forKey: "HarnessNotes.aiAgentMode")
+        .flatMap(AIAgentMode.init(rawValue:)) ?? .auto {
+        didSet { UserDefaults.standard.set(aiAgentMode.rawValue, forKey: "HarnessNotes.aiAgentMode") }
+    }
     var chatSessions: [AIChatSession] = []
     var activeChatSessionID: UUID = UUID()
     var agentHighlightedTabID: UUID? = nil
@@ -490,6 +516,8 @@ final class AppState {
     var searchQuery: String = ""
     var searchHits: [SearchHit] = []
     var isSearching: Bool = false
+    var isSearchIndexTemporary = false
+    var searchIndexNeedsRebuild = false
     var focusedRawEntryID: UUID? = nil
     var focusedRawEntryNonce: Int = 0
     /// 当从 ⌘K 或相关记录点开早于最近 200 条的历史随记时，临时置顶展示以便稳定落位
@@ -531,15 +559,14 @@ final class AppState {
     @ObservationIgnored var commandPaletteSearchTask: Task<Void, Never>?
     @ObservationIgnored var sidePanelRequestTask: Task<Void, Never>?
     @ObservationIgnored var sidePanelRequestGate = StreamingRequestGate()
-    @ObservationIgnored var lastSidePanelPrompt: String = ""
     var recentlyClosedTabs: [ClosedTabRecord<BrowserTab>] = []
 
     // MARK: - 动态视图
     var selectedLayoutHint: LayoutHint = .outline
     var savedViews: [ViewIntent] = []
     var viewRecalledEntries: [UUID: [RawEntry]] = [:]
-    var isCompilingView: Bool = false
-    var usedOfflineFallback: Bool = false
+    var compilingViewIDs: Set<UUID> = []
+    var viewCompilationErrors: [UUID: String] = [:]
 
     // MARK: - 锚点区 & Nimbalyst 行内 Diff 安全阀
     var anchors: [AnchorDocument] = []
@@ -548,6 +575,9 @@ final class AppState {
     /// 尚未成功落盘的笔记草稿。退出和重新打开标签时以这里为准，避免用旧内存覆盖新输入。
     var anchorSaveLedger = DocumentSaveLedger<UUID>()
     var externalDraftLedger = DocumentSaveLedger<String>()
+    var anchorSaveJobs: [UUID: Task<Bool, Never>] = [:]
+    var anchorConflicts: Set<UUID> = []
+    var externalConflicts: Set<String> = []
     var proposals: [ChangeProposal] = []
 
     // MARK: - 个人认知宪法 & 后台园艺 (GardeningActor)
@@ -556,7 +586,9 @@ final class AppState {
     var topicClusters: [TopicCluster] = []
     var socraticInsights: [SocraticInsight] = []
     var gardeningRuns: [GardeningRunReport] = []
-    var isGardeningRunning: Bool = false
+    var isGardeningRunning: Bool { gardeningJob != nil }
+    var gardeningStage: GardeningStage?
+    var gardeningJob: Task<GardeningRunReport, any Error>?
     var capturesSinceLastGarden: Int = 0
     var periodicGardeningTask: Task<Void, Never>?
 
@@ -611,6 +643,8 @@ final class AppState {
             return !key.isEmpty
         case .ollama:
             return ollamaOnline
+        case .openAICompatible where routerConfig.compatibleBaseURL.lowercased().contains("deepseek"):
+            return !DeepSeekKeyResolver.resolve(explicitKey: KeychainStore.load(account: ProviderKind.openAICompatible.keychainAccount)).isEmpty
         case .openAI, .anthropic, .gemini, .openAICompatible:
             let key = KeychainStore.load(account: routerConfig.reasoningRoute.provider.keychainAccount) ?? ""
             return !key.isEmpty
@@ -623,6 +657,7 @@ final class AppState {
 
     // MARK: - HarnessCore Actors
     var vaultLayout: VaultLayout
+    @ObservationIgnored var isSwitchingVault = false
     var rawStore: RawStreamStore?
     var database: DatabaseManager?
     var policyStore: PolicyStore?
@@ -678,6 +713,17 @@ final class AppState {
         return result
     }
 
+    func pendingProposal(_ id: UUID) -> ChangeProposal? {
+        proposals.first { $0.id == id && $0.pendingHunkCount > 0 }
+    }
+
+    func openSuggestionReview(_ proposalID: UUID) {
+        guard let proposal = pendingProposal(proposalID),
+              let anchor = anchors.first(where: { $0.id == proposal.targetAnchorID }) else { return }
+        suggestionReviewRequest = (proposalID, UUID())
+        openAnchorTab(anchor)
+    }
+
     var activeCitations: [RawEntry] {
         switch activeTab?.kind {
         case .dynamicView(let id):
@@ -725,7 +771,7 @@ final class AppState {
         }
         switch activeTab?.kind {
         case .anchor(let id):
-            return anchors.first { $0.id == id }?.title ?? "锚点文档"
+            return anchors.first { $0.id == id }?.title ?? "受保护笔记"
         case .dynamicView(let id):
             return savedViews.first { $0.id == id }?.query ?? "动态视图"
         case .write:
@@ -822,8 +868,8 @@ final class AppState {
         }
     }
 
-    var canGoBack: Bool { historyCursor > 0 }
-    var canGoForward: Bool { historyCursor >= 0 && historyCursor < tabHistory.count - 1 }
+    var canGoBack: Bool { workspaceTabState.canGoBack }
+    var canGoForward: Bool { workspaceTabState.canGoForward }
 
     // MARK: - Init
 
@@ -885,23 +931,14 @@ final class AppState {
             await refreshOllamaStatus()
         }
 
-        // 切出窗口或退出应用时立刻同步落盘草稿与打开标签页，彻底防丢
+        // 切出时落盘。退出由应用代理等待全部保存完成。
         NotificationCenter.default.addObserver(
             forName: NSApplication.willResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.flushDraftsAndTabsImmediately()
-            }
-        }
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.flushDraftsAndTabsImmediately()
+                await self?.flushDraftsAndTabsImmediately()
             }
         }
     }

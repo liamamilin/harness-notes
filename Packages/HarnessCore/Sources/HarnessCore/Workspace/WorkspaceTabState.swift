@@ -49,9 +49,24 @@ public struct WorkspaceTabState<Tab: WorkspaceTabItem>: Equatable, Sendable {
         self.recentlyClosed = recentlyClosed
     }
 
-    public var canGoBack: Bool { historyCursor > 0 }
-    public var canGoForward: Bool { historyCursor >= 0 && historyCursor < history.count - 1 }
+    public var canGoBack: Bool { previousHistoryIndex != nil }
+    public var canGoForward: Bool { nextHistoryIndex != nil }
     public var canReopenClosedTab: Bool { !recentlyClosed.isEmpty }
+
+    private var previousHistoryIndex: Int? {
+        guard history.indices.contains(historyCursor) else { return nil }
+        return history[..<historyCursor].indices.reversed().first(where: canVisitHistoryEntry)
+    }
+
+    private var nextHistoryIndex: Int? {
+        guard history.indices.contains(historyCursor) else { return nil }
+        return history[(historyCursor + 1)...].indices.first(where: canVisitHistoryEntry)
+    }
+
+    private func canVisitHistoryEntry(_ index: Int) -> Bool {
+        let id = history[index]
+        return id != activeTabID && contains(id)
+    }
 
     public func contains(_ id: UUID) -> Bool {
         tabs.contains { $0.id == id }
@@ -129,19 +144,19 @@ public struct WorkspaceTabState<Tab: WorkspaceTabItem>: Equatable, Sendable {
         return tabs.indices.contains(idx) ? tabs[idx].id : nil
     }
 
-    /// 历史后退；游标总会移动，但只有目标标签仍存在时才激活（返回 true）。
+    /// 历史后退；跳过已关闭的标签和当前标签。
     @discardableResult
     public mutating func goBack() -> Bool {
-        guard canGoBack else { return false }
-        historyCursor -= 1
-        return select(history[historyCursor], recordHistory: false)
+        guard let index = previousHistoryIndex else { return false }
+        historyCursor = index
+        return select(history[index], recordHistory: false)
     }
 
     @discardableResult
     public mutating func goForward() -> Bool {
-        guard canGoForward else { return false }
-        historyCursor += 1
-        return select(history[historyCursor], recordHistory: false)
+        guard let index = nextHistoryIndex else { return false }
+        historyCursor = index
+        return select(history[index], recordHistory: false)
     }
 
     private mutating func pushClosed(_ records: [ClosedTabRecord<Tab>]) {

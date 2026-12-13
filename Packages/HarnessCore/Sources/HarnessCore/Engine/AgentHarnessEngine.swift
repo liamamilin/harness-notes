@@ -106,12 +106,14 @@ public struct AgentToolExecutionResult: Sendable {
     public let ok: Bool
     public let summary: String
     public let output: String
+    public let proposalID: UUID?
 
-    public init(toolName: String, ok: Bool, summary: String, output: String) {
+    public init(toolName: String, ok: Bool, summary: String, output: String, proposalID: UUID? = nil) {
         self.toolName = toolName
         self.ok = ok
         self.summary = summary
         self.output = output
+        self.proposalID = proposalID
     }
 }
 
@@ -120,12 +122,20 @@ public struct AgentToolTrace: Identifiable, Hashable, Codable, Sendable {
     public let toolName: String
     public let summary: String
     public let ok: Bool
+    public let proposalID: UUID?
 
-    public init(id: UUID = UUID(), toolName: String, summary: String, ok: Bool) {
+    public init(id: UUID = UUID(), toolName: String, summary: String, ok: Bool, proposalID: UUID? = nil) {
         self.id = id
         self.toolName = toolName
         self.summary = summary
         self.ok = ok
+        self.proposalID = ok ? proposalID : nil
+    }
+
+    public init(result: AgentToolExecutionResult) {
+        self.init(
+            toolName: result.toolName, summary: result.summary, ok: result.ok, proposalID: result.proposalID
+        )
     }
 }
 
@@ -258,18 +268,19 @@ public struct HarnessWorkspaceSnapshot: Sendable {
             lines.append("- 书签分组：\(bookmarkFolders.joined(separator: "、"))")
         }
 
-        if !referencedContexts.isEmpty {
-            lines.append("- 用户主动 @ 引用的标签页：")
-            for ref in referencedContexts {
-                lines.append("  ### @\(ref.title)\n  \(String(ref.content.prefix(1200)))")
-            }
-        }
+        if !referencedContexts.isEmpty { lines.append(renderManualReferences()) }
 
         if !policySummary.isEmpty {
             lines.append("- 用户长期 AI 偏好：\n\(policySummary)")
         }
 
         return lines.joined(separator: "\n")
+    }
+
+    fileprivate func renderManualReferences() -> String {
+        guard !referencedContexts.isEmpty else { return "" }
+        let items = referencedContexts.map { "  ### @\($0.title)\n  \(String($0.content.prefix(1200)))" }
+        return "【用户手动引用的资料】\n" + items.joined(separator: "\n")
     }
 }
 
@@ -303,7 +314,7 @@ public struct AgentHarnessEngine: Sendable {
 
     ## 安全边界（必须遵守）
     1. 「随记」是永久追加记录，绝不能删除或覆写历史随记；需要把随记变成可编辑文档时，调用 `open_raw_entry`（`mode: "promote_to_anchor"` 或 `"continue_writing"`）。
-    2. 「受保护笔记」受安全阀保护，绝不能直接覆写原文，只能通过 `propose_anchor_edit` 生成行内红删绿增修改建议供用户审批。
+    2. 已保存笔记的行内修改建议由 `propose_anchor_edit` 提交。明确的直接修改由应用单独处理，受保护笔记始终需要审阅。只有本轮成功的工具结果才能证明建议已生成。禁止把聊天中的改写文字、以前的回复或计划描述为已经生成建议、打开审阅或写入正文。
     3. 严禁虚构不存在的随记或笔记；不确定时先调用 `search_knowledge` 或查看工作区状态。
 
     ## 工具调用格式
@@ -329,7 +340,7 @@ public struct AgentHarnessEngine: Sendable {
        参数：`{"content": "要保存的 Markdown 内容"}`
     6. `create_anchor_note` — 创建一篇新的受保护笔记并立即打开标签页。
        参数：`{"title": "笔记标题", "content": "完整 Markdown 正文", "folder": "可选：顺便收藏到的书签分组名"}`
-    7. `propose_anchor_edit` — 向受保护笔记发起行内红删绿增修改建议（严守安全阀，不直接覆盖原文，并自动打开审阅页）。
+    7. `propose_anchor_edit` — 为已保存笔记提交行内红删绿增修改建议。成功后应用在回复里显示「查看修改建议」，由用户打开并审阅。
        参数：`{"title": "笔记标题（留空默认当前打开的笔记）", "instruction": "具体的修改、补充、精简或大纲起草要求"}`
     8. `update_current_draft` — 在当前写作页草稿中追加或写入内容（仅当用户明确让你帮写/扩写/起草到当前写作页时调用）。
        参数：`{"content": "Markdown 文本", "mode": "append" | "replace"}`
@@ -350,10 +361,10 @@ public struct AgentHarnessEngine: Sendable {
     """
 
     public static let chatOnlyPrompt: String = """
-    你是 HarnessNotes 内置的个人认知助手（当前处于「仅对话」只读模式）。
-    - 你只能基于下方提供的工作区上下文、用户 @ 引用的笔记/分组以及历史随记进行深度思考、对比分析与文字建议。
+    你是 HarnessNotes 内置的个人认知助手，当前处于「仅对话与手动引用」模式。
+    - 根据对话和用户手动引用的资料回答。需要其他笔记时，请用户手动添加。
     - 当前模式下不要输出任何 `<tool_call>`，也不要声称你已经修改了文件或界面。
-    - 回答请清晰、有洞察、使用中文，引用历史随记时可标注 `[#编号]`。
+    - 请清晰、自然地用中文回答。
     """
 
     public func runTurn(
@@ -369,18 +380,20 @@ public struct AgentHarnessEngine: Sendable {
         onStreamingAnswerDelta: (@Sendable (String) async -> Void)? = nil
     ) async throws -> AgentHarnessTurnResult {
         var recallBlock = ""
-        if !recalledEntries.isEmpty {
-            let formatted = recalledEntries.enumerated().map { idx, e in
+        let includedEntries = allowTools ? recalledEntries : []
+        if !includedEntries.isEmpty {
+            let formatted = includedEntries.enumerated().map { idx, e in
                 "[#\(idx + 1)] \(String(e.content.prefix(320)))"
             }.joined(separator: "\n")
             recallBlock = "\n\n【自动语义召回的相关历史随记】\n\(formatted)"
         }
 
         let baseInstruction = allowTools ? Self.toolCatalogPrompt : Self.chatOnlyPrompt
+        let contextBlock = allowTools ? workspaceSnapshot.renderContextBlock() : workspaceSnapshot.renderManualReferences()
         let systemPrompt = """
         \(baseInstruction)
 
-        \(workspaceSnapshot.renderContextBlock())\(recallBlock)
+        \(contextBlock)\(recallBlock)
         """
 
         var messages: [LLMMessage] = [LLMMessage(role: .system, content: systemPrompt)]
@@ -396,6 +409,7 @@ public struct AgentHarnessEngine: Sendable {
             var streamedProse = ""
             var decidedAsToolTurn = false
             var startedStreamingProse = false
+            var suppressProse = false
 
             let stream = provider.streamChat(
                 messages: messages,
@@ -404,12 +418,6 @@ public struct AgentHarnessEngine: Sendable {
 
             for try await piece in stream {
                 rawStepOutput.append(piece)
-
-                if !allowTools {
-                    startedStreamingProse = true
-                    await onStreamingAnswerDelta?(piece)
-                    continue
-                }
 
                 if !decidedAsToolTurn {
                     let trimmed = rawStepOutput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -432,6 +440,10 @@ public struct AgentHarnessEngine: Sendable {
                     }
                     startedStreamingProse = true
                     let safeDelta = Self.stripIncompleteToolTag(rawStepOutput)
+                    if !suppressProse {
+                        suppressProse = Self.hasUnverifiedAnchorEditClaim(String(safeDelta.suffix(160)), traces: allTraces)
+                    }
+                    guard !suppressProse else { continue }
                     if safeDelta.count > streamedProse.count {
                         let newChunk = String(safeDelta.dropFirst(streamedProse.count))
                         streamedProse = safeDelta
@@ -444,8 +456,13 @@ public struct AgentHarnessEngine: Sendable {
 
             let parsedCalls = allowTools ? Self.parseToolCalls(from: rawStepOutput) : []
             if parsedCalls.isEmpty {
-                finalAnswer = Self.stripToolCallBlocks(from: rawStepOutput)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let answer = Self.stripToolCallBlocks(from: rawStepOutput).trimmingCharacters(in: .whitespacesAndNewlines)
+                if Self.hasUnverifiedAnchorEditClaim(answer, traces: allTraces) {
+                    finalAnswer = allTraces.last(where: { $0.ok && $0.proposalID != nil })?.summary
+                        ?? "本轮没有执行这项笔记修改。请明确要修改的笔记和内容后重试。"
+                } else {
+                    finalAnswer = answer
+                }
                 if !startedStreamingProse && !finalAnswer.isEmpty {
                     await onStreamingAnswerDelta?(finalAnswer)
                 }
@@ -458,7 +475,7 @@ public struct AgentHarnessEngine: Sendable {
 
             for call in parsedCalls {
                 let res = await executeTool(call)
-                let trace = AgentToolTrace(toolName: res.toolName, summary: res.summary, ok: res.ok)
+                let trace = AgentToolTrace(result: res)
                 allTraces.append(trace)
                 await onToolExecuted?(trace)
                 observations.append(
@@ -482,8 +499,18 @@ public struct AgentHarnessEngine: Sendable {
         return AgentHarnessTurnResult(
             finalAnswer: finalAnswer,
             toolTraces: allTraces,
-            citedEntries: recalledEntries
+            citedEntries: includedEntries
         )
+    }
+
+    private static func hasUnverifiedAnchorEditClaim(_ text: String, traces: [AgentToolTrace]) -> Bool {
+        let savedAnchor = #"已(?:经)?(?:帮你|为你|替你|成功|直接|自动|按[^，。！？\n]{1,20}){0,2}(?:修改|改写|重写|更新|保存|写入|覆盖|应用)(?:了|到|进|至|好)?[^，。！？\n]{0,24}(?:原文|正文|笔记|文档)|(?:原文|正文|笔记|文档)[^，。！？\n]{0,16}已(?:经)?(?:修改|改写|重写|更新|保存|写入|覆盖)"#
+        let review = #"已(?:经)?(?:帮你|为你|替你|成功|自动){0,2}(?:生成|提交|保存)[^，。！？\n]{0,24}(?:修改建议|行内建议|待审建议|审阅建议)|(?:修改建议|行内建议|待审建议|审阅建议)[^，。！？\n]{0,16}已(?:经)?(?:生成|提交|保存)"#
+        let openedReview = #"已(?:经)?[^，。！？\n]{0,22}打开[^，。！？\n]{0,12}(?:审阅|建议栏)"#
+        if text.range(of: savedAnchor, options: .regularExpression) != nil
+            || text.range(of: openedReview, options: .regularExpression) != nil { return true }
+        return !traces.contains { $0.ok && $0.proposalID != nil }
+            && text.range(of: review, options: .regularExpression) != nil
     }
 
     // MARK: - Tool Call Parsing Helpers

@@ -1,6 +1,6 @@
 # 02. 系统技术架构与数据规范设计
 
-> **可验证基准日期**：2026-12-07（与当前仓库 70 个 Swift 文件对齐：`HarnessCore` 34 个核心源码 + `HarnessMCPServer` 1 个入口 + 2 个测试文件、`HarnessNotesApp` 33 个源码；`./scripts/verify.sh` 4 步全绿，单测 44/44 通过）。
+> 工程结构与验证证据见 [成品交付账本](./03_ROADMAP_AND_ACCEPTANCE.md#2-成品交付账本)。
 
 ---
 
@@ -60,7 +60,7 @@ flowchart TB
     - `ExternalMarkdownFile.swift`：外部 `.md` 原位读写（路径规范化、原子写回原路径，失败原样抛出错误，不复制进 Vault）
     - `StreamingRequestGate.swift`：AI 流式请求代次闸门（同一时刻仅一个在途请求；停止 / 新对话后旧请求的迟到 chunk、工具回调与错误全部丢弃）
   - `MCP/`：`MCPServerEngine.swift`（JSON-RPC 2.0 协议路由 + 6 项受控本地工具与 Resources）+ `Sources/HarnessMCPServer/main.swift`（`harness-mcp` stdio 可执行入口）
-  - `Tests/HarnessCoreTests/`（44 项 Swift Testing 用例全绿）：`HarnessCoreTests.swift`（23 项内核单测）、`WorkspaceStateRegressionTests.swift`（21 项 P0 回归，对应 QA 清单 T4-03/T4-06、T8-01、T8-05、T6-02/T6-03）
+  - `Tests/HarnessCoreTests/`：`HarnessCoreTests.swift` 覆盖内核与存储故障恢复，`WorkspaceStateRegressionTests.swift` 覆盖编辑与工作区回归。
 - **`HarnessNotesApp`**（macOS App Target，关闭 App Sandbox 以自由读写用户本地 Vault，共 33 个源码文件）：
   - 根状态与入口：`HarnessNotesApp.swift`（入口、菜单命令、App Intents）、`AppState.swift`（`@MainActor @Observable`，仅保留数据模型、存储属性、HarnessCore Actor 句柄、Computed Helpers 与 `init`）
   - `State/`（7，`extension AppState` 按业务域拆分）：
@@ -91,8 +91,8 @@ flowchart TB
 │   ├── 2026-12.jsonl                # 按月分片，每行一条 ISO8601 JSON (RawEntry)
 │   └── assets/YYYY-MM/              # 粘贴/拖拽图片附件，Markdown 相对路径引用
 ├── anchors/                         # [人类主权区] 标准 Markdown，兼容任何外部编辑器
-│   ├── .anchors.json                # 笔记清单（id、title、isLocked、sourceRawEntryID、updatedAt）
-│   ├── .history/<anchorID>.json     # 自动版本快照（每次保存/接受建议留档，上限 40 份）
+│   ├── .anchors.json                # 笔记清单，含相对文件名、来源与参考随记 ID
+│   ├── .history/<anchorID>.json     # 自动版本快照（上限 40 份），同目录可有待恢复的审批记录
 │   └── *.md                         # 受保护笔记正文
 ├── compiled/                        # [可重建衍生层与工作区会话]
 │   ├── topics/                      # GardeningActor 生成的自动主题
@@ -111,7 +111,9 @@ flowchart TB
 └── index.sqlite                     # [可重建衍生索引] GRDB + FTS5 + entry_vectors BLOB
 ```
 
-> **跨设备同步友好模式（已实现）**：在「设置 → 数据与同步」开启后，`index.sqlite` 自动移至本机 `~/Library/Caches/HarnessNotes/<vault-hash>/index.sqlite`，Vault 目录内 100% 为纯文本文件，放入 iCloud Drive / Git / Syncthing 零 SQLite 锁冲突。
+> 在「设置 → 数据与同步」开启同步友好模式后，本机在 `~/Library/Caches/HarnessNotes/<vault-hash>/index.sqlite` 建立索引。之前留在 Vault 根目录的索引可从同步范围排除。旧库迁移请保留原始记录、笔记与附件，以及草稿、会话和已保存视图。
+
+搬迁或恢复 Vault 时，复制整个目录，并在「设置 → 数据与同步」选择新位置。旧版笔记清单的绝对路径会用当前库和文件名重新定位，下次保存清单时写为相对文件名。笔记 ID、书签和历史持续有效。
 
 ---
 

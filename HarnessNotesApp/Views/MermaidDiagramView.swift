@@ -13,11 +13,6 @@ struct MermaidDiagramView: View {
         let to: String
     }
 
-    private var isHorizontal: Bool {
-        let first = source.components(separatedBy: .newlines).first?.lowercased() ?? ""
-        return first.contains(" lr") || first.contains(" rl")
-    }
-
     private var parsedEdges: [FlowEdge] {
         var labelsByID: [String: String] = [:]
         var edges: [FlowEdge] = []
@@ -109,18 +104,10 @@ struct MermaidDiagramView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(parsedEdges) { edge in
-                            if isHorizontal {
-                                HStack(spacing: 8) {
-                                    nodePill(edge.from)
-                                    arrowConnector(label: edge.label, horizontal: true)
-                                    nodePill(edge.to)
-                                }
-                            } else {
-                                HStack(spacing: 8) {
-                                    nodePill(edge.from)
-                                    arrowConnector(label: edge.label, horizontal: true)
-                                    nodePill(edge.to)
-                                }
+                            HStack(spacing: 8) {
+                                nodePill(edge.from)
+                                arrowConnector(label: edge.label)
+                                nodePill(edge.to)
                             }
                         }
                     }
@@ -150,7 +137,7 @@ struct MermaidDiagramView: View {
             )
     }
 
-    private func arrowConnector(label: String, horizontal: Bool) -> some View {
+    private func arrowConnector(label: String) -> some View {
         HStack(spacing: 4) {
             if !label.isEmpty {
                 Text(label)

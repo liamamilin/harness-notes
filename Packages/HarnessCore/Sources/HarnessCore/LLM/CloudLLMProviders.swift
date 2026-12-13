@@ -4,26 +4,8 @@ import Foundation
 
 public enum DeepSeekKeyResolver {
     public static let defaultEnvFilePaths: [String] = {
-        var paths: [String] = []
-        let sourceFileURL = URL(fileURLWithPath: #filePath)
-        let repoRootURL = sourceFileURL
-            .deletingLastPathComponent() // LLM
-            .deletingLastPathComponent() // HarnessCore
-            .deletingLastPathComponent() // Sources
-            .deletingLastPathComponent() // HarnessCore
-            .deletingLastPathComponent() // Packages
-            .deletingLastPathComponent() // harness-notes
-        paths.append(repoRootURL.appendingPathComponent(".env").path)
-
-        let cwd = FileManager.default.currentDirectoryPath
-        if !cwd.isEmpty && cwd != "/" {
-            paths.append((cwd as NSString).appendingPathComponent(".env"))
-        }
-
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        paths.append("\(home)/.harness-notes/.env")
-        paths.append("\(home)/.env")
-        return paths
+        return ["\(home)/.harness-notes/.env"]
     }()
 
     public static func resolve(explicitKey: String? = nil, customEnvFile: String? = nil) -> String {
@@ -84,13 +66,18 @@ public enum DeepSeekKeyResolver {
         if let fromEnv = env["DEEPSEEK_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !fromEnv.isEmpty {
             return "已读取环境变量 DEEPSEEK_API_KEY"
         }
+        if let path = env["DEEPSEEK_ENV_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let key = OpenCodeGoKeyResolver.readEnvValue(named: "DEEPSEEK_API_KEY", fromFile: (path as NSString).expandingTildeInPath),
+           !key.isEmpty {
+            return "已读取 DEEPSEEK_ENV_FILE 指定的 .env"
+        }
         for path in defaultEnvFilePaths {
             if let found = OpenCodeGoKeyResolver.readEnvValue(named: "DEEPSEEK_API_KEY", fromFile: path), !found.isEmpty {
                 let shortName = URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent
                 return "已自动读取 .env（\(shortName)）"
             }
         }
-        return "未配置密钥（请在项目根目录 .env 填入 DEEPSEEK_API_KEY）"
+        return "未配置密钥（可在设置中输入或配置 DEEPSEEK_API_KEY）"
     }
 }
 
@@ -237,7 +224,7 @@ public struct OpenAICompatibleProvider: FIMCompletionProvider, EmbeddingProvider
             let task = Task {
                 do {
                     guard !key.isEmpty else {
-                        throw LLMProviderError.connectionFailed("未配置 \(providerName) API Key（请在项目根目录 .env 填入 DEEPSEEK_API_KEY）")
+                        throw LLMProviderError.connectionFailed("未配置 \(providerName) API Key")
                     }
                     var req = URLRequest(url: endpoint)
                     req.httpMethod = "POST"
@@ -336,7 +323,7 @@ public struct AnthropicProvider: LLMProvider, Sendable {
             .map { AnthropicMessage(role: $0.role == .assistant ? "assistant" : "user", content: $0.content) }
         let payload = AnthropicRequest(
             model: options.model,
-            maxTokens: 4096,
+            maxTokens: options.maxTokens ?? 4096,
             system: systemPrompt.isEmpty ? nil : systemPrompt,
             messages: dialog,
             temperature: options.temperature,
@@ -412,10 +399,8 @@ public struct GeminiProvider: LLMProvider, EmbeddingProvider, Sendable {
 
     public func checkHealth() async -> Bool {
         guard !apiKey.isEmpty else { return false }
-        var comps = URLComponents(url: baseURL.appendingPathComponent("models"), resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "key", value: apiKey)]
-        guard let url = comps?.url else { return false }
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: baseURL.appendingPathComponent("models"))
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         req.timeoutInterval = 6
         do {
             let (_, resp) = try await URLSession.shared.data(for: req)
@@ -448,7 +433,7 @@ public struct GeminiProvider: LLMProvider, EmbeddingProvider, Sendable {
         let body = GeminiGenerateRequest(
             systemInstruction: systemPrompt.isEmpty ? nil : GeminiContent(role: nil, parts: [GeminiPart(text: systemPrompt)]),
             contents: contents,
-            generationConfig: GeminiGenerationConfig(temperature: options.temperature)
+            generationConfig: GeminiGenerationConfig(temperature: options.temperature, maxOutputTokens: options.maxTokens)
         )
 
         return AsyncThrowingStream { continuation in
@@ -459,15 +444,13 @@ public struct GeminiProvider: LLMProvider, EmbeddingProvider, Sendable {
                     }
                     let path = "models/\(options.model):streamGenerateContent"
                     var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
-                    comps?.queryItems = [
-                        URLQueryItem(name: "alt", value: "sse"),
-                        URLQueryItem(name: "key", value: key)
-                    ]
+                    comps?.queryItems = [URLQueryItem(name: "alt", value: "sse")]
                     guard let endpoint = comps?.url else {
                         throw LLMProviderError.invalidEndpoint(path)
                     }
                     var req = URLRequest(url: endpoint)
                     req.httpMethod = "POST"
+                    req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.httpBody = try JSONEncoder().encode(body)
                     req.timeoutInterval = 180
@@ -509,13 +492,10 @@ public struct GeminiProvider: LLMProvider, EmbeddingProvider, Sendable {
             throw LLMProviderError.connectionFailed("未配置 Gemini API Key")
         }
         let path = "models/\(modelName):embedContent"
-        var comps = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "key", value: apiKey)]
-        guard let endpoint = comps?.url else {
-            throw LLMProviderError.invalidEndpoint(path)
-        }
+        let endpoint = baseURL.appendingPathComponent(path)
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONEncoder().encode(
             GeminiEmbedRequest(content: GeminiContent(role: nil, parts: [GeminiPart(text: text)]))
@@ -649,6 +629,7 @@ private struct GeminiPart: Codable {
 
 private struct GeminiGenerationConfig: Encodable {
     let temperature: Double
+    let maxOutputTokens: Int?
 }
 
 private struct GeminiStreamResponse: Decodable {

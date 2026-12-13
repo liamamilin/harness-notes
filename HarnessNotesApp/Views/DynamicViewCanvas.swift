@@ -5,6 +5,9 @@ import SwiftUI
 struct DynamicViewCanvas: View {
     @Bindable var appState: AppState
     let viewID: UUID
+    @State private var showSources = false
+
+    private static let sourceReference = try! NSRegularExpression(pattern: #"`\[#(\d+)\]`|\[#(\d+)\](?!\()"#)
 
     private var viewIntent: ViewIntent? {
         appState.savedViews.first { $0.id == viewID }
@@ -13,6 +16,7 @@ struct DynamicViewCanvas: View {
     var body: some View {
         VStack(spacing: 0) {
             if let view = viewIntent {
+                let compiling = appState.compilingViewIDs.contains(viewID)
                 HStack(spacing: 12) {
                     Menu {
                         ForEach(LayoutHint.allCases, id: \.self) { hint in
@@ -29,13 +33,17 @@ struct DynamicViewCanvas: View {
                         .foregroundStyle(.secondary)
                     }
                     .menuStyle(.borderlessButton)
+                    .disabled(compiling)
 
-                    Text("·").foregroundStyle(.quaternary)
-                    Text("\(view.citedRawIDs.count) 条来源")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
+                    if !view.citedRawIDs.isEmpty {
+                        Button("\(view.citedRawIDs.count) 条参考随记") { showSources.toggle() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.accentColor)
+                            .popover(isPresented: $showSources, arrowEdge: .top) { sourcesList(for: view) }
+                    }
 
-                    if appState.usedOfflineFallback {
+                    if view.usedOfflineFallback == true {
                         Text("· 离线预览")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.orange)
@@ -49,7 +57,7 @@ struct DynamicViewCanvas: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-                    .disabled(appState.isCompilingView)
+                    .disabled(compiling)
 
                     Button("存为笔记") {
                         Task { await appState.pinActiveViewAsAnchor() }
@@ -60,7 +68,7 @@ struct DynamicViewCanvas: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 3.5)
                     .background(Color.primary.opacity(0.08), in: Capsule())
-                    .disabled(view.generatedMarkdown.isEmpty || appState.isCompilingView)
+                    .disabled(view.generatedMarkdown.isEmpty || compiling)
 
                     Menu {
                         Button("复制 Markdown") {
@@ -89,7 +97,12 @@ struct DynamicViewCanvas: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if view.generatedMarkdown.isEmpty && appState.isCompilingView {
+                        if let failure = appState.viewCompilationErrors[viewID] {
+                            Label(failure, systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                        }
+                        if compiling {
                             HStack(spacing: 10) {
                                 ProgressView().controlSize(.small)
                                 Text("正在生成 AI 视图…")
@@ -97,11 +110,19 @@ struct DynamicViewCanvas: View {
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.top, 40)
-                        } else {
+                        }
+                        if !view.generatedMarkdown.isEmpty {
                             RenderedMarkdownBlocks(
-                                markdown: view.generatedMarkdown,
+                                markdown: markdownWithSourceLinks(view),
                                 resolveAssetURL: { appState.resolveAssetURL(for: $0) }
                             )
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard url.scheme == "harness-source" else { return .systemAction }
+                                guard let id = UUID(uuidString: url.lastPathComponent),
+                                      view.citedRawIDs.contains(id) else { return .discarded }
+                                openSource(id)
+                                return .handled
+                            })
                         }
                     }
                     .padding(.horizontal, 48)
@@ -113,11 +134,68 @@ struct DynamicViewCanvas: View {
             }
         }
     }
+
+    private func sourcesList(for view: ViewIntent) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(view.citedRawIDs.enumerated()), id: \.offset) { index, id in
+                    let source = sourceEntry(id)
+                    Button {
+                        showSources = false
+                        openSource(id)
+                    } label: {
+                        Label(source.map { "\(index + 1). \($0.content)" } ?? "\(index + 1). 随记暂不可用",
+                              systemImage: "doc.text")
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(source == nil)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 340, height: min(320, CGFloat(view.citedRawIDs.count * 42 + 28)))
+    }
+
+    private func sourceEntry(_ id: UUID) -> RawEntry? {
+        appState.viewRecalledEntries[viewID]?.first { $0.id == id } ?? appState.entries.first { $0.id == id }
+    }
+
+    private func openSource(_ id: UUID) {
+        guard let entry = sourceEntry(id) else {
+            appState.showToast("这条来源暂不可用")
+            return
+        }
+        appState.openRawArchiveTab(focusingEntryID: id, entry: entry)
+    }
+
+    private func markdownWithSourceLinks(_ view: ViewIntent) -> String {
+        var inCodeFence = false
+        return view.generatedMarkdown.components(separatedBy: "\n").map { line in
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                inCodeFence.toggle()
+                return line
+            }
+            guard !inCodeFence else { return line }
+            let original = line as NSString
+            var result = line
+            let matches = Self.sourceReference.matches(in: line, range: NSRange(location: 0, length: original.length))
+            for match in matches.reversed() {
+                let digits = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
+                guard let number = Int(original.substring(with: digits)), number > 0,
+                      view.citedRawIDs.indices.contains(number - 1), let range = Range(match.range, in: result) else { continue }
+                let id = view.citedRawIDs[number - 1]
+                result.replaceSubrange(range, with: "[来源 \(number)](harness-source://view/\(id.uuidString))")
+            }
+            return result
+        }.joined(separator: "\n")
+    }
 }
 
 struct RenderedMarkdownBlocks: View {
     let markdown: String
-    var resolveAssetURL: ((String) -> URL)? = nil
+    var resolveAssetURL: ((String) -> URL?)? = nil
     /// 可选：当用户点击阅读/分屏态中的待办复选框（行首 `- [ ]` / `- [x]`）时回调对应 0-based 行号
     var onToggleTaskLine: ((Int) -> Void)? = nil
     /// 可选：点击代码块右上角复制按钮时回调
@@ -228,12 +306,17 @@ struct RenderedMarkdownBlocks: View {
         return (kind, customTitle.isEmpty ? kind.defaultTitle : customTitle)
     }
 
-    private static func parseBlocks(from markdown: String) -> [Block] {
+    private static func parseBlocks(from markdown: String, ensureEditableBlankLine: Bool) -> [Block] {
         let lines = markdown.components(separatedBy: "\n")
         var result: [Block] = []
         var idx = 0
         var counter = 0
         var calloutCounts: [String: Int] = [:]
+
+        // 空文档：Visual 可编辑时合成一行空白，便于直接开写
+        if ensureEditableBlankLine && (markdown.isEmpty || (lines.count == 1 && lines[0].isEmpty)) {
+            return [.line(id: 0, lineIndex: 0, text: "")]
+        }
 
         // 1. 识别顶部 YAML Frontmatter
         if lines.first?.trimmingCharacters(in: .whitespaces) == "---" {
@@ -334,7 +417,9 @@ struct RenderedMarkdownBlocks: View {
     }
 
     private var visibleBlocks: [VisibleItem] {
-        let source = cachedBlocks.isEmpty && !markdown.isEmpty ? Self.parseBlocks(from: markdown) : cachedBlocks
+        let source = cachedBlocks.isEmpty && !markdown.isEmpty
+            ? Self.parseBlocks(from: markdown, ensureEditableBlankLine: isInlineEditable)
+            : cachedBlocks
         var result: [VisibleItem] = []
         var activeFoldLevel: Int? = nil
         var headingStack: [(level: Int, title: String)] = []
@@ -364,84 +449,103 @@ struct RenderedMarkdownBlocks: View {
     }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 9) {
-            ForEach(visibleBlocks, id: \.block.id) { item in
-                switch item.block {
-                case .frontmatter(_, let pairs):
-                    renderFrontmatter(pairs: pairs)
-                case .callout(_, let kind, let title, let foldKey, let lines):
-                    renderCallout(foldKey: foldKey, kind: kind, title: title, lines: lines)
-                case .mermaid(_, let source):
-                    MermaidDiagramView(source: source)
-                case .code(_, let lang, let body):
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(lang.isEmpty ? "code" : lang)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                            Button {
-                                if let onCopyCode {
-                                    onCopyCode(body)
-                                } else {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(body, forType: .string)
-                                }
-                            } label: {
-                                Label("复制", systemImage: "doc.on.doc")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            Text(body)
-                                .font(.system(size: 13, design: .monospaced))
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(HarnessTheme.subtleChip, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(HarnessTheme.hairline, lineWidth: 0.8))
-                case .table(let tableID, let headerLineIndex, let headers, let rows):
-                    renderTable(tableID: tableID, headerLineIndex: headerLineIndex, headers: headers, rows: rows)
-                case .line(_, let lineIndex, let line):
-                    EditableMarkdownLineRow(
-                        line: line,
-                        lineIndex: lineIndex,
-                        isEditable: isInlineEditable,
-                        isFoldedHeading: item.isFoldedHeading,
-                        resolveAssetURL: resolveAssetURL,
-                        onToggleTask: (onToggleTaskLine != nil || isInlineEditable) ? {
-                            handleToggleLineTask(lineIndex)
-                        } : nil,
-                        onToggleFoldHeading: {
-                            guard let path = item.headingPath else { return }
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                if collapsedHeadingPaths.contains(path) {
-                                    collapsedHeadingPaths.remove(path)
-                                } else {
-                                    collapsedHeadingPaths.insert(path)
-                                }
-                            }
-                        },
-                        onCommitLineEdit: { newLine in
-                            let updated = MarkdownInlinePatcher.updateLine(in: markdown, lineIndex: lineIndex, newLine: newLine)
-                            if updated != markdown {
-                                onMarkdownChange?(updated)
-                            }
-                        }
-                    )
+        // 可编辑态禁止 LazyVStack：点选行进入 TextField 时 Lazy 布局会与焦点滚入/尺寸变化互搏，
+        // 在「填满视口的 minHeight」等场景下会主线程 100% 卡死（采样落在 LazySubviewPlacements）。
+        // 只读大文档仍用 LazyVStack。
+        Group {
+            if isInlineEditable {
+                VStack(alignment: .leading, spacing: 9) {
+                    blockRows
+                }
+            } else {
+                LazyVStack(alignment: .leading, spacing: 9) {
+                    blockRows
                 }
             }
         }
         .modifier(ConditionalTextSelection(enabled: !isInlineEditable))
         .onAppear {
-            cachedBlocks = Self.parseBlocks(from: markdown)
+            cachedBlocks = Self.parseBlocks(from: markdown, ensureEditableBlankLine: isInlineEditable)
         }
         .onChange(of: markdown) { _, newValue in
-            cachedBlocks = Self.parseBlocks(from: newValue)
+            cachedBlocks = Self.parseBlocks(from: newValue, ensureEditableBlankLine: isInlineEditable)
+        }
+    }
+
+    @ViewBuilder
+    private var blockRows: some View {
+        ForEach(visibleBlocks, id: \.block.id) { item in
+            switch item.block {
+            case .frontmatter(_, let pairs):
+                renderFrontmatter(pairs: pairs)
+            case .callout(_, let kind, let title, let foldKey, let lines):
+                renderCallout(foldKey: foldKey, kind: kind, title: title, lines: lines)
+            case .mermaid(_, let source):
+                MermaidDiagramView(source: source)
+            case .code(_, let lang, let body):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(lang.isEmpty ? "code" : lang)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Button {
+                            if let onCopyCode {
+                                onCopyCode(body)
+                            } else {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(body, forType: .string)
+                            }
+                        } label: {
+                            Label("复制", systemImage: "doc.on.doc")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    // 可编辑栈内避免再套横向 ScrollView，减少嵌套懒布局风险
+                    Text(body)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(HarnessTheme.subtleChip, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(HarnessTheme.hairline, lineWidth: 0.8))
+            case .table(let tableID, let headerLineIndex, let headers, let rows):
+                renderTable(tableID: tableID, headerLineIndex: headerLineIndex, headers: headers, rows: rows)
+            case .line(_, let lineIndex, let line):
+                EditableMarkdownLineRow(
+                    line: line,
+                    lineIndex: lineIndex,
+                    isEditable: isInlineEditable,
+                    isFoldedHeading: item.isFoldedHeading,
+                    resolveAssetURL: resolveAssetURL,
+                    onToggleTask: (onToggleTaskLine != nil || isInlineEditable) ? {
+                        handleToggleLineTask(lineIndex)
+                    } : nil,
+                    onToggleFoldHeading: {
+                        guard let path = item.headingPath else { return }
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            if collapsedHeadingPaths.contains(path) {
+                                collapsedHeadingPaths.remove(path)
+                            } else {
+                                collapsedHeadingPaths.insert(path)
+                            }
+                        }
+                    },
+                    onCommitLineEdit: { newLine, insertBlankAfter in
+                        var updated = MarkdownInlinePatcher.updateLine(in: markdown, lineIndex: lineIndex, newLine: newLine)
+                        if insertBlankAfter {
+                            updated = MarkdownInlinePatcher.insertLineAfter(in: updated, lineIndex: lineIndex, newLine: "")
+                        }
+                        if updated != markdown {
+                            onMarkdownChange?(updated)
+                        }
+                    }
+                )
+            }
         }
     }
 
@@ -992,10 +1096,11 @@ private struct EditableMarkdownLineRow: View {
     let lineIndex: Int
     let isEditable: Bool
     let isFoldedHeading: Bool
-    let resolveAssetURL: ((String) -> URL)?
+    let resolveAssetURL: ((String) -> URL?)?
     let onToggleTask: (() -> Void)?
     let onToggleFoldHeading: () -> Void
-    let onCommitLineEdit: (String) -> Void
+    /// (newLine, insertBlankAfter) — ↩ 保存并可在下方插入空行以续写
+    let onCommitLineEdit: (String, Bool) -> Void
 
     @State private var isEditing: Bool = false
     @State private var draft: String = ""
@@ -1021,7 +1126,7 @@ private struct EditableMarkdownLineRow: View {
                     .font(editingFont)
                     .focused($isFocused)
                     .onSubmit {
-                        commit()
+                        commit(insertBlankAfter: true)
                     }
                     .onExitCommand {
                         cancel()
@@ -1035,7 +1140,7 @@ private struct EditableMarkdownLineRow: View {
                     )
 
                 HStack(spacing: 8) {
-                    Text("↩ 保存 · Esc 取消")
+                    Text("↩ 保存并换行 · Esc 取消 · 可继续写 ## / ** / - ")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                     Spacer()
@@ -1043,7 +1148,7 @@ private struct EditableMarkdownLineRow: View {
                         .buttonStyle(.plain)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    Button("保存") { commit() }
+                    Button("保存") { commit(insertBlankAfter: false) }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color.accentColor)
@@ -1065,13 +1170,14 @@ private struct EditableMarkdownLineRow: View {
                     // 延迟 80ms，让点击「取消」按钮先置位 didCommitOrCancel，避免失焦抢先保存
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                         if isEditing && !didCommitOrCancel {
-                            commit()
+                            commit(insertBlankAfter: false)
                         }
                     }
                 }
             }
         } else {
-            let canEditLine = isEditable && !trimmed.isEmpty && trimmed != "---"
+            // 空白行与正文均可点选进入 Visual 编辑；分割线除外
+            let canEditLine = isEditable && trimmed != "---"
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 lineContentView(trimmed: trimmed)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1091,7 +1197,8 @@ private struct EditableMarkdownLineRow: View {
                 }
             }
             .padding(.horizontal, 4)
-            .padding(.vertical, 1)
+            .padding(.vertical, trimmed.isEmpty ? 6 : 1)
+            .frame(minHeight: trimmed.isEmpty ? 22 : nil)
             .background(
                 (canEditLine && isHovered) ? Color.primary.opacity(0.025) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -1113,13 +1220,13 @@ private struct EditableMarkdownLineRow: View {
         isEditing = true
     }
 
-    private func commit() {
+    private func commit(insertBlankAfter: Bool) {
         guard !didCommitOrCancel else { return }
         didCommitOrCancel = true
         isEditing = false
         isFocused = false
-        if draft != line {
-            onCommitLineEdit(draft)
+        if draft != line || insertBlankAfter {
+            onCommitLineEdit(draft, insertBlankAfter)
         }
     }
 

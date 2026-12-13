@@ -14,7 +14,16 @@ public actor DatabaseManager {
         try Self.runMigrations(on: dbQueue)
     }
 
-    /// 内存数据库构造器，供单元测试快速使用
+    /// 本地索引无法打开时，可用内存索引继续访问原始随记。
+    public static func openSearchIndex(at url: URL) throws -> (database: DatabaseManager, isTemporary: Bool) {
+        do {
+            return (try DatabaseManager(databaseURL: url), false)
+        } catch {
+            return (try DatabaseManager(inMemory: true), true)
+        }
+    }
+
+    /// 内存数据库构造器
     public init(inMemory: Bool = true) throws {
         self.dbQueue = try DatabaseQueue()
         try Self.runMigrations(on: dbQueue)
@@ -100,9 +109,22 @@ public actor DatabaseManager {
     /// 基于原始流全量同步/重建 FTS5 索引（保留仍有效的向量，避免无谓重算）
     public func rebuildIndex(from entries: [RawEntry]) throws {
         try dbQueue.write { db in
+            let embeddedRows = try Row.fetchAll(db, sql: """
+                SELECT r.id, r.content
+                FROM raw_entries r
+                JOIN entry_vectors v ON v.entry_id = r.id
+                """)
+            let embeddedContent: [String: String] = Dictionary(uniqueKeysWithValues: embeddedRows.map {
+                ($0["id"], $0["content"])
+            })
             try db.execute(sql: "DELETE FROM raw_entries_fts")
             try db.execute(sql: "DELETE FROM raw_entries")
-            for entry in entries {
+            for entry in RawStreamStore.uniqueEntries(entries) {
+                let id = entry.id.uuidString
+                if let oldContent = embeddedContent[id], !oldContent.utf8.elementsEqual(entry.content.utf8) {
+                    try db.execute(sql: "DELETE FROM entry_vectors WHERE entry_id = ?", arguments: [id])
+                    try db.execute(sql: "DELETE FROM entry_embeddings_meta WHERE entry_id = ?", arguments: [id])
+                }
                 let metadataJSON = Self.encodeMetadata(entry.metadata)
                 try db.execute(
                     sql: """
@@ -110,7 +132,7 @@ public actor DatabaseManager {
                     VALUES (?, ?, ?, ?, ?)
                     """,
                     arguments: [
-                        entry.id.uuidString,
+                        id,
                         entry.createdAt.timeIntervalSince1970,
                         entry.content,
                         entry.source.rawValue,
@@ -122,7 +144,7 @@ public actor DatabaseManager {
                     INSERT INTO raw_entries_fts (entry_id, content, source)
                     VALUES (?, ?, ?)
                     """,
-                    arguments: [entry.id.uuidString, entry.content, entry.source.rawValue]
+                    arguments: [id, entry.content, entry.source.rawValue]
                 )
             }
         }
@@ -282,8 +304,14 @@ public actor DatabaseManager {
 
             if hits.count < limit {
                 let likeTerms = tokens.isEmpty ? [trimmed] : tokens
-                let conditions = likeTerms.map { _ in "content LIKE ?" }.joined(separator: " OR ")
-                let args: [any DatabaseValueConvertible] = likeTerms.map { "%\($0)%" } + [limit]
+                let conditions = likeTerms.map { _ in "content LIKE ? ESCAPE '!'" }.joined(separator: " OR ")
+                let args: [any DatabaseValueConvertible] = likeTerms.map { term in
+                    let escaped = term
+                        .replacingOccurrences(of: "!", with: "!!")
+                        .replacingOccurrences(of: "%", with: "!%")
+                        .replacingOccurrences(of: "_", with: "!_")
+                    return "%\(escaped)%"
+                } + [limit]
                 let sql = """
                 SELECT id, created_at, content, source, metadata_json
                 FROM raw_entries

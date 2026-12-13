@@ -1,5 +1,17 @@
 import Foundation
 
+public enum GardeningStage: Sendable {
+    case topics, insights, proposals
+
+    public var displayName: String {
+        switch self {
+        case .topics: return "归纳随记主题…"
+        case .insights: return "检查思考提醒…"
+        case .proposals: return "检查笔记修改建议…"
+        }
+    }
+}
+
 /// B. GardeningActor（后台自主园艺调谐循环 — Reconciliation Kernel）
 /// - 读取 `policy/constitution.yaml` 与最近 `steering_history.jsonl`
 /// - 流沙区自动聚类 -> 写入 `compiled/topics/`（JSON 索引 + 透明可读 `.md` 文件）
@@ -86,7 +98,8 @@ public actor GardeningActor {
         provider: any LLMProvider,
         model: String,
         embeddingProvider: (any EmbeddingProvider)? = nil,
-        embeddingModelKey: String? = nil
+        embeddingModelKey: String? = nil,
+        onStage: @Sendable (GardeningStage) async -> Void = { _ in }
     ) async throws -> GardeningRunReport {
         let startTime = Date()
         let entries = try await rawStore.readAll(newestFirst: true)
@@ -108,6 +121,8 @@ public actor GardeningActor {
         }
 
         // 1. 流沙区主题聚类（compiled/topics/）
+        try Task.checkCancellation()
+        await onStage(.topics)
         let (topics, clusterFallback) = await buildTopicClusters(
             entries: entries,
             policy: policy,
@@ -115,9 +130,11 @@ public actor GardeningActor {
             provider: provider,
             model: model
         )
+        try Task.checkCancellation()
         try saveTopicsAndMarkdown(topics, allEntries: entries)
 
         // 2. 苏格拉底观点冲突与演化探测（compiled/insights/）
+        await onStage(.insights)
         let existingInsights = (try? loadInsights()) ?? []
         let (newInsights, insightFallback) = await detectSocraticInsights(
             entries: entries,
@@ -126,12 +143,14 @@ public actor GardeningActor {
             provider: provider,
             model: model
         )
+        try Task.checkCancellation()
         if !newInsights.isEmpty {
             let mergedInsights = newInsights + existingInsights
             try saveInsights(Array(mergedInsights.prefix(40)))
         }
 
         // 3. 锚点区自动匹配与行内 Diff PR 生成（严守 isLocked 安全阀）
+        await onStage(.proposals)
         let proposalsCreated = try await generateAnchorProposalsIfRelevant(
             entries: entries,
             policy: policy,
@@ -141,6 +160,7 @@ public actor GardeningActor {
             embeddingModelKey: embeddingModelKey
         )
 
+        try Task.checkCancellation()
         let report = GardeningRunReport(
             trigger: trigger,
             processedEntryCount: entries.count,
@@ -155,24 +175,17 @@ public actor GardeningActor {
         return report
     }
 
-    /// 一键全量重编 compiled/：清空所有衍生主题与洞察缓存，基于不可变 raw/ + policy/ 重新生成
+    /// 一键全量重编：重建索引后按原始随记及偏好重新生成主题与洞察。
     /// 铁律：绝不触碰 raw/、anchors/ 以及 policy/bookmarks.json！
     @discardableResult
     public func rebuildCompiledKnowledge(
         provider: any LLMProvider,
         model: String,
         embeddingProvider: (any EmbeddingProvider)? = nil,
-        embeddingModelKey: String? = nil
+        embeddingModelKey: String? = nil,
+        onStage: @Sendable (GardeningStage) async -> Void = { _ in }
     ) async throws -> GardeningRunReport {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: layout.compiledTopicsDirectoryURL.path) {
-            try? fm.removeItem(at: layout.compiledTopicsDirectoryURL)
-        }
-        if fm.fileExists(atPath: layout.compiledInsightsDirectoryURL.path) {
-            try? fm.removeItem(at: layout.compiledInsightsDirectoryURL)
-        }
-        try layout.ensureDirectoriesExist()
-
+        try Task.checkCancellation()
         let entries = try await rawStore.readAll(newestFirst: true)
         try await database.rebuildIndex(from: entries)
 
@@ -181,7 +194,8 @@ public actor GardeningActor {
             provider: provider,
             model: model,
             embeddingProvider: embeddingProvider,
-            embeddingModelKey: embeddingModelKey
+            embeddingModelKey: embeddingModelKey,
+            onStage: onStage
         )
     }
 
@@ -223,7 +237,8 @@ public actor GardeningActor {
             ],
             provider: provider,
             model: model,
-            temperature: 0.2
+            temperature: 0.2,
+            disableThinking: true
         ),
            let parsed = Self.decodeJSONArray(LLMTopicDTO.self, from: rawJSON),
            !parsed.isEmpty {
@@ -306,7 +321,8 @@ public actor GardeningActor {
             ],
             provider: provider,
             model: model,
-            temperature: 0.3
+            temperature: 0.3,
+            disableThinking: true
         ),
            let parsed = Self.decodeJSONArray(LLMInsightDTO.self, from: rawJSON),
            !parsed.isEmpty {
@@ -363,6 +379,7 @@ public actor GardeningActor {
         var createdCount = 0
 
         for anchor in lockedAnchors {
+            try Task.checkCancellation()
             let anchorContent = (try? await anchorStore.readContent(of: anchor)) ?? ""
             guard !anchorContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
 
@@ -406,6 +423,7 @@ public actor GardeningActor {
                 provider: provider,
                 model: model
             )
+            try Task.checkCancellation()
 
             let trimmedAddition = addition.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedAddition.isEmpty else { continue }
@@ -540,13 +558,14 @@ public actor GardeningActor {
         messages: [LLMMessage],
         provider: any LLMProvider,
         model: String,
-        temperature: Double
+        temperature: Double,
+        disableThinking: Bool = false
     ) async -> String? {
         var result = ""
         do {
             let stream = provider.streamChat(
                 messages: messages,
-                options: LLMRequestOptions(model: model, temperature: temperature)
+                options: LLMRequestOptions(model: model, temperature: temperature, disableThinking: disableThinking)
             )
             for try await chunk in stream {
                 result.append(chunk)

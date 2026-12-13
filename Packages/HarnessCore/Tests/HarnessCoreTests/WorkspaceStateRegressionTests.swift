@@ -91,6 +91,25 @@ func tabShortcutsAndHistory() {
     #expect(!state.canGoForward)
 }
 
+@Test("前进和后退会跳过已关闭的历史标签")
+func tabHistorySkipsClosedTabs() {
+    let home = TestTab(.write)
+    var state = makeTabState(home: home)
+    let closed = state.open(TestTab(.anchor(UUID())))
+    let destination = state.open(TestTab(.rawArchive))
+    let didClose = state.close(closed, draft: nil)
+    #expect(didClose)
+
+    let didGoBack = state.goBack()
+    #expect(didGoBack)
+    #expect(state.activeTabID == home.id)
+    #expect(!state.canGoBack)
+    let didGoForward = state.goForward()
+    #expect(didGoForward)
+    #expect(state.activeTabID == destination)
+    #expect(!state.canGoForward)
+}
+
 @Test("T4-03 ⌘W 关闭当前标签激活左侧邻居，⌘⇧T 按 LIFO 原样恢复（含草稿）")
 func tabCloseAndReopenLIFO() throws {
     let home = TestTab(.write)
@@ -422,6 +441,36 @@ func externalMarkdownCanonicalURL() throws {
     let url = URL(fileURLWithPath: "/tmp/notes/../notes/a.md")
     #expect(ExternalMarkdownFile.canonicalFileURL(for: url)?.path == "/tmp/notes/a.md")
     #expect(ExternalMarkdownFile.canonicalFileURL(for: try #require(URL(string: "https://example.com/a.md"))) == nil)
+}
+
+@Test("条件保存保留外部编辑，重新读取后可正常写回")
+func externalMarkdownDoesNotOverwriteNewerDiskContent() throws {
+    let root = try makeTempDirectory("conflict")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("conflict.md")
+    try ExternalMarkdownFile.write("开始", to: url)
+    let opened = try ExternalMarkdownFile.read(at: url)
+    try ExternalMarkdownFile.write("外部改动", to: url)
+    #expect(throws: MarkdownWriteConflict.self) {
+        try ExternalMarkdownFile.write("我的草稿", to: url, replacing: opened)
+    }
+    #expect(try ExternalMarkdownFile.read(at: url) == "外部改动")
+    try ExternalMarkdownFile.write("外部改动\n我的草稿", to: url, replacing: "外部改动")
+    #expect(try ExternalMarkdownFile.read(at: url) == "外部改动\n我的草稿")
+}
+
+@Test("笔记保存检测到磁盘改动时保留外部版本及历史")
+func anchorSaveDoesNotOverwriteNewerDiskContent() async throws {
+    let root = try makeTempDirectory("anchor-conflict")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try AnchorStore(layout: VaultLayout(rootURL: root))
+    let note = try await store.createAnchor(title: "测试", markdown: "初始正文")
+    try ExternalMarkdownFile.write("外部编辑", to: URL(fileURLWithPath: note.filePath))
+    await #expect(throws: MarkdownWriteConflict.self) {
+        try await store.saveUserEdit(anchorID: note.id, newContent: "草稿", expectedContent: "初始正文")
+    }
+    #expect(try await store.readContent(of: note) == "外部编辑")
+    #expect(try await store.listSnapshots(anchorID: note.id).isEmpty)
 }
 
 @Test("T8-01 外部文件不存在时读取抛出明确错误")

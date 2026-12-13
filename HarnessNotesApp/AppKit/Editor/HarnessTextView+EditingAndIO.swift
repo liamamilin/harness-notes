@@ -272,6 +272,10 @@ extension HarnessTextView {
 
     private func handleImagePasteboard(_ pb: NSPasteboard) -> Bool {
         guard isEditable, let handler = onImageDataReceived else { return false }
+        let insert: @MainActor (String) -> Void = { [weak self] snippet in
+            guard let self, isEditable else { return }
+            insertText(snippet, replacementRange: selectedRange())
+        }
 
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
             let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff"]
@@ -279,10 +283,7 @@ extension HarnessTextView {
             if !imageURLs.isEmpty {
                 for url in imageURLs {
                     if let data = try? Data(contentsOf: url) {
-                        handler(data, url.pathExtension.lowercased()) { [weak self] snippet in
-                            self?.insertText(snippet, replacementRange: self?.selectedRange() ?? NSRange(location: 0, length: 0))
-                            self?.didChangeText()
-                        }
+                        handler(data, url.pathExtension.lowercased(), insert)
                     }
                 }
                 return true
@@ -292,19 +293,13 @@ extension HarnessTextView {
         let hasPlainText = pb.string(forType: .string)?.isEmpty == false
         if !hasPlainText {
             if let png = pb.data(forType: .png) {
-                handler(png, "png") { [weak self] snippet in
-                    self?.insertText(snippet, replacementRange: self?.selectedRange() ?? NSRange(location: 0, length: 0))
-                    self?.didChangeText()
-                }
+                handler(png, "png", insert)
                 return true
             }
             if let tiff = pb.data(forType: .tiff),
                let rep = NSBitmapImageRep(data: tiff),
                let png = rep.representation(using: .png, properties: [:]) {
-                handler(png, "png") { [weak self] snippet in
-                    self?.insertText(snippet, replacementRange: self?.selectedRange() ?? NSRange(location: 0, length: 0))
-                    self?.didChangeText()
-                }
+                handler(png, "png", insert)
                 return true
             }
         }

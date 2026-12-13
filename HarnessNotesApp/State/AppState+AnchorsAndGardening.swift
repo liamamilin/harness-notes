@@ -6,36 +6,51 @@ import Observation
 extension AppState {
     // MARK: - 写入原始流 & Hybrid 检索
 
-    func capture(content: String, source: EntrySource = .quickCapture) async {
-        guard let ingestion else { return }
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+    @discardableResult
+    func capture(content: String, source: EntrySource = .quickCapture, showError: Bool = true) async -> Bool {
+        await capture(RawEntry(content: content, source: source), showError: showError)
+    }
+
+    @discardableResult
+    func capture(_ draft: RawEntry, deduplicateByID: Bool = false, showError: Bool = true) async -> Bool {
+        guard let ingestion else {
+            if showError { lastErrorMessage = "资料库暂不可用，暂时无法存入随记。" }
+            return false
+        }
+        guard !draft.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         do {
             let embedder = routerConfig.makeEmbeddingProvider()
             let key = routerConfig.activeEmbeddingModelKey
             let entry = try await ingestion.ingest(
-                content: trimmed,
-                source: source,
+                draft,
+                deduplicateByID: deduplicateByID,
                 embeddingProvider: embedder,
                 embeddingModelKey: key
             )
-            entries.insert(entry, at: 0)
+            let needsRebuild = await ingestion.indexNeedsRebuild
+            guard self.ingestion === ingestion else { return true }
+            let isNewEntry = !entries.contains(where: { $0.id == entry.id })
+            if isNewEntry { entries.insert(entry, at: 0) }
+            searchIndexNeedsRebuild = needsRebuild
             if !searchQuery.isEmpty {
-                await performSearch(searchQuery)
+                let query = searchQuery
+                Task { await performSearch(query) }
             }
             Task {
                 try? await Task.sleep(for: .milliseconds(600))
                 await refreshEmbeddingStats()
             }
             // 累积满 3 条新碎片且非 manual 模式时，自动静默触发一次后台园艺调谐
-            capturesSinceLastGarden += 1
+            if isNewEntry { capturesSinceLastGarden += 1 }
             if capturesSinceLastGarden >= 3 && policy.reviewCadence != "manual" {
                 capturesSinceLastGarden = 0
                 Task { await runGardeningNow(trigger: "threshold", silent: true) }
             }
             showToast("已存入随记")
+            return true
         } catch {
-            lastErrorMessage = "写入失败：\(error.localizedDescription)"
+            if showError { lastErrorMessage = "写入失败：\(error.localizedDescription)" }
+            return false
         }
     }
 
@@ -49,15 +64,21 @@ extension AppState {
         }
         guard let ingestion else { return }
         isSearching = true
+        defer {
+            if searchQuery == query { isSearching = false }
+        }
         do {
             let embedder = routerConfig.makeEmbeddingProvider()
-            searchHits = try await ingestion.hybridSearch(
+            let hits = try await ingestion.hybridSearch(
                 query: trimmed,
                 embeddingProvider: embedder,
                 embeddingModelKey: routerConfig.activeEmbeddingModelKey,
                 limit: 40
             )
+            guard searchQuery == query else { return }
+            searchHits = hits
         } catch {
+            guard searchQuery == query else { return }
             lastErrorMessage = "检索失败：\(error.localizedDescription)"
         }
     }
@@ -75,7 +96,7 @@ extension AppState {
         openAISidePanelConsideringSuggestionsRail()
         sidePanelSection = .chat
 
-        if let anchorID, action != .askAI,
+        if aiAgentMode == .auto, let anchorID, action != .askAI,
            let anchor = anchors.first(where: { $0.id == anchorID }) {
             // 受保护笔记内选中改写：直接通过 Harness 工具定向生成针对该段落的行内红删绿增修改建议（单次调用、零延迟）
             let directive: String
@@ -95,26 +116,10 @@ extension AppState {
             请务必针对下面这段原文生成 replace 模式的精准修改建议（original_quote 需与原文精确一致）：
             「\(excerpt)」
             """
-            sidePanelMessages.append(AISidePanelMessage(sender: .user, text: "[\(action.rawValue)] 「\(String(excerpt.prefix(80)))」"))
-            isSidePanelBusy = true
-            let res = await executeHarnessTool(
-                AgentToolCall(
-                    name: "propose_anchor_edit",
-                    arguments: [
-                        "title": .string(anchor.title),
-                        "instruction": .string(instruction)
-                    ]
-                )
-            )
-            isSidePanelBusy = false
-            sidePanelMessages.append(
-                AISidePanelMessage(
-                    sender: .assistant,
-                    text: res.ok
-                        ? "已针对选中段落生成行内修改建议，请在左侧文档审阅并选择「接受 / 编辑后再接受 / 拒绝」。"
-                        : "生成修改建议失败：\(res.output)",
-                    toolTraces: [AgentToolTrace(toolName: res.toolName, summary: res.summary, ok: res.ok)]
-                )
+            await sendSidePanelSelectionEdit(
+                anchor: anchor,
+                instruction: instruction,
+                label: "[\(action.rawValue)] 「\(String(excerpt.prefix(80)))」"
             )
             return
         }
@@ -133,15 +138,114 @@ extension AppState {
         await sendSidePanelMessage()
     }
 
+    func submitAnchorEditSuggestion(for anchor: AnchorDocument, instruction: String) async -> AgentToolExecutionResult {
+        let toolName = "propose_anchor_edit"
+        guard let viewCompiler, let anchorStore, let markdown = anchorContents[anchor.id] else {
+            return AgentToolExecutionResult(toolName: toolName, ok: false, summary: "无法读取目标笔记", output: "")
+        }
+        let route = routerConfig.reasoningRoute
+        do {
+            let proposal = try await viewCompiler.proposeAnchorInlineEdit(
+                anchor: anchor, currentMarkdown: markdown, instruction: instruction,
+                provider: routerConfig.makeLLMProvider(for: route), model: route.model,
+                embeddingProvider: routerConfig.makeEmbeddingProvider(),
+                embeddingModelKey: routerConfig.activeEmbeddingModelKey, requiresStructuredEdit: true
+            )
+            let latestProposals = try await anchorStore.listProposals()
+            guard self.anchorStore === anchorStore else { throw CancellationError() }
+            proposals = latestProposals
+            return AgentToolExecutionResult(
+                toolName: toolName, ok: true,
+                summary: "已为「\(anchor.title)」生成 \(proposal.pendingHunkCount) 处修改建议",
+                output: "原文未改动。可通过回复中的「查看修改建议」打开审阅。",
+                proposalID: proposal.id
+            )
+        } catch {
+            return AgentToolExecutionResult(
+                toolName: toolName, ok: false, summary: "未生成修改建议", output: error.localizedDescription
+            )
+        }
+    }
+
+    func applyDirectAnchorEdit(for anchor: AnchorDocument, instruction: String) async -> AgentToolExecutionResult {
+        let toolName = "apply_anchor_edit"
+        guard let viewCompiler, let anchorStore, let baseline = anchorContents[anchor.id] else {
+            return AgentToolExecutionResult(toolName: toolName, ok: false, summary: "无法读取目标笔记", output: "")
+        }
+        let route = routerConfig.reasoningRoute
+        do {
+            guard pendingAnchorDraft(anchorID: anchor.id) == nil, anchorSaveJobs[anchor.id] == nil else {
+                throw MarkdownWriteConflict()
+            }
+            guard let updated = try await viewCompiler.prepareDirectAnchorEdit(
+                anchor: anchor, currentMarkdown: baseline, instruction: instruction,
+                provider: routerConfig.makeLLMProvider(for: route), model: route.model
+            ) else {
+                return AgentToolExecutionResult(toolName: toolName, ok: false, summary: "模型未提出实际改动", output: "")
+            }
+            try Task.checkCancellation()
+            guard self.anchorStore === anchorStore,
+                  pendingAnchorDraft(anchorID: anchor.id) == nil, anchorSaveJobs[anchor.id] == nil,
+                  anchorContents[anchor.id] == baseline else { throw MarkdownWriteConflict() }
+            lastInternalWriteAt = Date()
+            let saved = try await anchorStore.agentWrite(
+                anchorID: anchor.id, newContent: updated, expectedContent: baseline
+            )
+            if self.anchorStore === anchorStore, let index = anchors.firstIndex(where: { $0.id == saved.id }) {
+                anchors[index] = saved
+                anchorContents[saved.id] = updated
+                syncAnchorTitleEverywhere(anchorID: saved.id, title: saved.title)
+                recordExternalAuthorshipDiff(docID: saved.id, oldText: baseline, newText: updated, source: .ai)
+            }
+            return AgentToolExecutionResult(
+                toolName: toolName, ok: true, summary: "已直接修改「\(saved.title)」",
+                output: "正文已保存。修改前的内容可在笔记「历史」中恢复。"
+            )
+        } catch is MarkdownWriteConflict {
+            return AgentToolExecutionResult(
+                toolName: toolName, ok: false, summary: "未写入笔记",
+                output: "笔记有未保存或较新的修改。请保存或检查磁盘内容后重试。"
+            )
+        } catch {
+            return AgentToolExecutionResult(
+                toolName: toolName, ok: false, summary: "未写入笔记", output: error.localizedDescription
+            )
+        }
+    }
+
     @discardableResult
     func saveAnchorEdit(anchorID: UUID, newContent: String, isAutoSave: Bool = false) async -> Bool {
         guard let anchorStore else { return false }
-        if isAutoSave && anchorContents[anchorID] == newContent {
-            anchorSaveLedger.clearDraft(for: anchorID, ifMatching: newContent)
-            return true
-        }
         noteAnchorDraft(anchorID: anchorID, content: newContent)
         let ticket = anchorSaveLedger.beginSave(newContent, for: anchorID)
+        let precedingSave = anchorSaveJobs[anchorID]
+        let job = Task {
+            _ = await precedingSave?.value
+            guard self.anchorStore === anchorStore, anchorSaveLedger.isLatest(ticket) else { return false }
+            defer {
+                if self.anchorStore === anchorStore, anchorSaveLedger.isLatest(ticket) { anchorSaveJobs[anchorID] = nil }
+            }
+            return await writeAnchorDraft(ticket, to: anchorStore, isAutoSave: isAutoSave)
+        }
+        anchorSaveJobs[anchorID] = job
+        return await job.value
+    }
+
+    private func writeAnchorDraft(
+        _ ticket: DocumentSaveLedger<UUID>.Ticket,
+        to anchorStore: AnchorStore,
+        isAutoSave: Bool
+    ) async -> Bool {
+        guard self.anchorStore === anchorStore else { return false }
+        let anchorID = ticket.documentID
+        guard let baseline = anchorContents[anchorID] else {
+            anchorConflicts.insert(anchorID)
+            return false
+        }
+        if isAutoSave && baseline == ticket.content {
+            anchorSaveLedger.clearDraft(for: anchorID, ifMatching: ticket.content)
+            return true
+        }
 
         // 自动保存默认不频繁产生快照（每 5 分钟最多留 1 份），手动 ⌘S 每次均留档
         let shouldSnapshot: Bool
@@ -159,16 +263,19 @@ extension AppState {
                 newContent: ticket.content,
                 syncTitleFromHeading: true,
                 snapshotReason: isAutoSave ? "自动保存快照" : "手动保存前",
-                recordSnapshot: shouldSnapshot
+                recordSnapshot: shouldSnapshot,
+                expectedContent: baseline
             )
+            guard self.anchorStore === anchorStore else { return false }
             let isLatestSave = anchorSaveLedger.completeSave(ticket)
-            if isLatestSave {
-                anchorContents[anchorID] = newContent
-            }
+            anchorContents[anchorID] = ticket.content
+            anchorConflicts.remove(anchorID)
             if shouldSnapshot && isAutoSave {
                 lastAutoSnapshotAtByAnchor[anchorID] = Date()
             }
-            anchors = try await anchorStore.listAnchors()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return false }
+            anchors = latestAnchors
             if isLatestSave {
                 syncAnchorTitleEverywhere(anchorID: anchorID, title: updated.title)
             }
@@ -176,8 +283,32 @@ extension AppState {
                 showToast("笔记已保存")
             }
             return true
+        } catch is MarkdownWriteConflict {
+            guard self.anchorStore === anchorStore else { return false }
+            anchorConflicts.insert(anchorID)
+            return false
         } catch {
+            guard self.anchorStore === anchorStore else { return false }
             lastErrorMessage = "保存笔记失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func exportAnchorConflictDraft(anchorID: UUID) async -> Bool {
+        guard let anchorStore,
+              let anchor = anchors.first(where: { $0.id == anchorID }),
+              let draft = pendingAnchorDraft(anchorID: anchorID),
+              exportConflictDraft(draft, original: URL(fileURLWithPath: anchor.filePath)) else { return false }
+        do {
+            let disk = try await anchorStore.readContent(of: anchor)
+            guard self.anchorStore === anchorStore, pendingAnchorDraft(anchorID: anchorID) == draft else { return false }
+            anchorSaveLedger.discardDraft(for: anchorID)
+            anchorConflicts.remove(anchorID)
+            anchorContents[anchorID] = disk
+            return true
+        } catch {
+            guard self.anchorStore === anchorStore else { return false }
+            lastErrorMessage = "草稿已另存。原笔记暂时无法打开：\(error.localizedDescription)"
             return false
         }
     }
@@ -192,22 +323,29 @@ extension AppState {
         lastInternalWriteAt = Date()
         do {
             let (updated, restoredContent) = try await anchorStore.restoreSnapshot(anchorID: anchorID, snapshotID: snapshotID)
-            anchors = try await anchorStore.listAnchors()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return }
+            anchors = latestAnchors
             anchorContents[anchorID] = restoredContent
             syncAnchorTitleEverywhere(anchorID: anchorID, title: updated.title)
             showToast("已恢复到选定历史版本（恢复前内容已自动留档）")
         } catch {
+            guard self.anchorStore === anchorStore else { return }
             lastErrorMessage = "恢复历史版本失败：\(error.localizedDescription)"
         }
     }
 
+    @discardableResult
     func createNewAnchorDocument(
         title: String? = nil,
         content: String? = nil,
         bookmarkFolderID: UUID? = nil,
         sourceRawEntryID: UUID? = nil
-    ) async {
-        guard let anchorStore else { return }
+    ) async -> AnchorDocument? {
+        guard let anchorStore else {
+            lastErrorMessage = "资料库暂不可用，暂时无法存为笔记。"
+            return nil
+        }
         let resolvedTitle = title ?? nextDefaultAnchorTitle()
         let body = content ?? "# \(resolvedTitle)\n\n"
         do {
@@ -217,15 +355,21 @@ extension AppState {
                 isLocked: true,
                 sourceRawEntryID: sourceRawEntryID
             )
-            anchors = try await anchorStore.listAnchors()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return nil }
+            anchors = latestAnchors
             anchorContents[doc.id] = body
             if let folderID = bookmarkFolderID {
                 await upsertBookmark(title: doc.title, target: .anchor(doc.id), folderID: folderID)
             }
+            guard self.anchorStore === anchorStore else { return nil }
             openAnchorTab(doc)
             showToast("已存为受保护笔记「\(doc.title)」")
+            return doc
         } catch {
-            lastErrorMessage = "创建锚点失败：\(error.localizedDescription)"
+            guard self.anchorStore === anchorStore else { return nil }
+            lastErrorMessage = "创建笔记失败：\(error.localizedDescription)"
+            return nil
         }
     }
 
@@ -234,27 +378,39 @@ extension AppState {
         guard !trimmed.isEmpty, let anchorStore else { return }
         do {
             let updated = try await anchorStore.renameAnchor(anchorID: anchorID, newTitle: trimmed)
-            anchors = try await anchorStore.listAnchors()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return }
+            anchors = latestAnchors
             if let content = try? await anchorStore.readContent(of: updated) {
+                guard self.anchorStore === anchorStore else { return }
                 anchorContents[anchorID] = content
             }
+            guard self.anchorStore === anchorStore else { return }
             syncAnchorTitleEverywhere(anchorID: anchorID, title: updated.title)
             showToast("已重命名为「\(updated.title)」")
         } catch {
+            guard self.anchorStore === anchorStore else { return }
             lastErrorMessage = "重命名失败：\(error.localizedDescription)"
         }
     }
 
     func deleteAnchor(anchorID: UUID) async {
         guard let anchorStore else { return }
-        let title = anchors.first { $0.id == anchorID }?.title ?? "锚点文档"
+        let bookmarkStore = self.bookmarkStore
+        let title = anchors.first { $0.id == anchorID }?.title ?? "受保护笔记"
         do {
             try await anchorStore.deleteAnchor(anchorID: anchorID)
-            anchors = try await anchorStore.listAnchors()
-            proposals = try await anchorStore.listProposals()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return }
+            anchors = latestAnchors
+            let latestProposals = try await anchorStore.listProposals()
+            guard self.anchorStore === anchorStore else { return }
+            proposals = latestProposals
             anchorContents.removeValue(forKey: anchorID)
             if let bookmarkStore {
                 let snapshot = try await bookmarkStore.removeEntries(forTarget: .anchor(anchorID))
+                guard self.anchorStore === anchorStore else { return }
+                guard self.bookmarkStore === bookmarkStore else { return }
                 bookmarkFolders = snapshot.folders
                 bookmarkEntries = snapshot.entries
             }
@@ -270,7 +426,8 @@ extension AppState {
             }
             showToast("已删除笔记「\(title)」")
         } catch {
-            lastErrorMessage = "删除锚点失败：\(error.localizedDescription)"
+            guard self.anchorStore === anchorStore else { return }
+            lastErrorMessage = "删除笔记失败：\(error.localizedDescription)"
         }
     }
 
@@ -289,18 +446,21 @@ extension AppState {
     private func nextDefaultAnchorTitle() -> String {
         let existingTitles = Set(anchors.map(\.title))
         var n = 1
-        while existingTitles.contains("新锚点 \(n)") {
+        while existingTitles.contains("新笔记 \(n)") {
             n += 1
         }
-        return "新锚点 \(n)"
+        return "新笔记 \(n)"
     }
 
     func toggleAnchorLock(_ id: UUID) async {
         guard let anchorStore, let doc = anchors.first(where: { $0.id == id }) else { return }
         do {
             _ = try await anchorStore.setLocked(anchorID: id, isLocked: !doc.isLocked)
-            anchors = try await anchorStore.listAnchors()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return }
+            anchors = latestAnchors
         } catch {
+            guard self.anchorStore === anchorStore else { return }
             lastErrorMessage = "切换锁定状态失败：\(error.localizedDescription)"
         }
     }
@@ -314,9 +474,14 @@ extension AppState {
                 hunkID: hunkID,
                 editedProposedText: editedProposedText
             )
-            anchors = try await anchorStore.listAnchors()
-            proposals = try await anchorStore.listProposals()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return }
+            anchors = latestAnchors
+            let latestProposals = try await anchorStore.listProposals()
+            guard self.anchorStore === anchorStore else { return }
+            proposals = latestProposals
             if let content = try? await anchorStore.readContent(of: updatedAnchor) {
+                guard self.anchorStore === anchorStore else { return }
                 let previous = anchorContents[updatedAnchor.id] ?? ""
                 anchorContents[updatedAnchor.id] = content
                 recordExternalAuthorshipDiff(
@@ -326,8 +491,10 @@ extension AppState {
                     source: editedProposedText == nil ? .ai : .human
                 )
             }
+            guard self.anchorStore === anchorStore else { return }
             showToast(editedProposedText == nil ? "✓ 已接受该处修改建议" : "✓ 已保存微调并接受该处修改建议")
         } catch {
+            guard self.anchorStore === anchorStore else { return }
             lastErrorMessage = "接受修改失败：\(error.localizedDescription)"
         }
     }
@@ -336,9 +503,12 @@ extension AppState {
         guard let anchorStore else { return }
         do {
             _ = try await anchorStore.rejectHunk(proposalID: proposalID, hunkID: hunkID)
-            proposals = try await anchorStore.listProposals()
+            let latestProposals = try await anchorStore.listProposals()
+            guard self.anchorStore === anchorStore else { return }
+            proposals = latestProposals
             showToast("已拒绝该处建议，原文保持不变")
         } catch {
+            guard self.anchorStore === anchorStore else { return }
             lastErrorMessage = "拒绝建议失败：\(error.localizedDescription)"
         }
     }
@@ -350,18 +520,30 @@ extension AppState {
         do {
             let previousAll = anchorContents[anchorID] ?? ""
             for p in targets {
+                guard self.anchorStore === anchorStore else { return }
                 let (updatedAnchor, _) = try await anchorStore.acceptProposal(id: p.id)
                 if let content = try? await anchorStore.readContent(of: updatedAnchor) {
+                    guard self.anchorStore === anchorStore else { return }
                     anchorContents[updatedAnchor.id] = content
                 }
             }
+            guard self.anchorStore === anchorStore else { return }
             if let latestAll = anchorContents[anchorID] {
                 recordExternalAuthorshipDiff(docID: anchorID, oldText: previousAll, newText: latestAll, source: .ai)
             }
-            anchors = try await anchorStore.listAnchors()
-            proposals = try await anchorStore.listProposals()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard self.anchorStore === anchorStore else { return }
+            anchors = latestAnchors
+            let latestProposals = try await anchorStore.listProposals()
+            guard self.anchorStore === anchorStore else { return }
+            proposals = latestProposals
             showToast("已接受全部修改建议")
         } catch {
+            guard self.anchorStore === anchorStore else { return }
+            if let refreshed = try? await anchorStore.listProposals(), self.anchorStore === anchorStore {
+                proposals = refreshed
+            }
+            guard self.anchorStore === anchorStore else { return }
             lastErrorMessage = "批量接受失败：\(error.localizedDescription)"
         }
     }
@@ -371,11 +553,15 @@ extension AppState {
         guard let anchorStore else { return }
         do {
             for p in targets {
+                guard self.anchorStore === anchorStore else { return }
                 _ = try await anchorStore.rejectProposal(id: p.id)
             }
-            proposals = try await anchorStore.listProposals()
+            let latestProposals = try await anchorStore.listProposals()
+            guard self.anchorStore === anchorStore else { return }
+            proposals = latestProposals
             showToast("已拒绝全部修改建议")
         } catch {
+            guard self.anchorStore === anchorStore else { return }
             lastErrorMessage = "批量拒绝失败：\(error.localizedDescription)"
         }
     }
@@ -399,54 +585,68 @@ extension AppState {
         }
     }
 
-    func runGardeningNow(trigger: String = "manual", silent: Bool = false) async {
-        guard let gardeningActor, !isGardeningRunning else { return }
-        isGardeningRunning = true
-        defer { isGardeningRunning = false }
-
-        let route = routerConfig.reasoningRoute
-        let provider = routerConfig.makeLLMProvider(for: route)
-        let embedder = routerConfig.makeEmbeddingProvider()
-
-        do {
-            let report = try await gardeningActor.runReconciliationCycle(
-                trigger: trigger,
-                provider: provider,
-                model: route.model,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey
-            )
-            await reloadGardeningArtifacts()
-            if !silent {
-                showToast("整理完成：\(report.topicsGenerated) 个自动主题 · \(report.insightsGenerated) 条思考提醒 · \(report.proposalsGenerated) 条修改建议")
-            }
-        } catch {
-            if !silent {
-                lastErrorMessage = "后台园艺失败：\(error.localizedDescription)"
-            }
-        }
+    @discardableResult
+    func runGardeningNow(trigger: String = "manual", silent: Bool = false) async -> Bool {
+        await performGardening(trigger: trigger, rebuild: false, silent: silent)
     }
 
     func rebuildCompiledKnowledgeNow() async {
-        guard let gardeningActor, !isGardeningRunning else { return }
-        isGardeningRunning = true
-        defer { isGardeningRunning = false }
+        _ = await performGardening(trigger: "rebuild", rebuild: true, silent: false)
+    }
 
+    func cancelGardening() {
+        gardeningJob?.cancel()
+        showToast("正在停止整理")
+    }
+
+    private func performGardening(trigger: String, rebuild: Bool, silent: Bool) async -> Bool {
+        guard let gardeningActor, gardeningJob == nil else { return false }
         let route = routerConfig.reasoningRoute
         let provider = routerConfig.makeLLMProvider(for: route)
         let embedder = routerConfig.makeEmbeddingProvider()
-
-        do {
-            let report = try await gardeningActor.rebuildCompiledKnowledge(
-                provider: provider,
-                model: route.model,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey
+        let embeddingKey = routerConfig.activeEmbeddingModelKey
+        let onStage: @Sendable (GardeningStage) async -> Void = { [weak self] stage in
+            await MainActor.run {
+                guard let self, self.gardeningActor === gardeningActor else { return }
+                self.gardeningStage = stage
+            }
+        }
+        let job = Task {
+            if rebuild {
+                return try await gardeningActor.rebuildCompiledKnowledge(
+                    provider: provider, model: route.model, embeddingProvider: embedder,
+                    embeddingModelKey: embeddingKey, onStage: onStage
+                )
+            }
+            return try await gardeningActor.runReconciliationCycle(
+                trigger: trigger, provider: provider, model: route.model, embeddingProvider: embedder,
+                embeddingModelKey: embeddingKey, onStage: onStage
             )
+        }
+        gardeningJob = job
+        defer {
+            if self.gardeningActor === gardeningActor {
+                gardeningJob = nil
+                gardeningStage = nil
+            }
+        }
+        do {
+            let report = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
+            guard self.gardeningActor === gardeningActor else { return false }
             await reloadGardeningArtifacts()
-            showToast("已重新整理全部内容（\(report.topicsGenerated) 个主题 · \(report.insightsGenerated) 条提醒）")
+            if !silent {
+                showToast("整理完成 · \(report.topicsGenerated) 个自动主题 · \(report.insightsGenerated) 条思考提醒 · \(report.proposalsGenerated) 条建议")
+            }
+            return true
         } catch {
-            lastErrorMessage = "全量重编失败：\(error.localizedDescription)"
+            guard self.gardeningActor === gardeningActor else { return false }
+            await reloadGardeningArtifacts()
+            if error is CancellationError {
+                if !silent { showToast("整理已停止。已完成的结果仍可查看。") }
+            } else if !silent {
+                lastErrorMessage = "整理失败：\(error.localizedDescription)"
+            }
+            return false
         }
     }
 
@@ -483,9 +683,11 @@ extension AppState {
         lastInternalWriteAt = Date()
         do {
             try await policyStore.savePolicy(policy)
+            guard self.policyStore === policyStore else { return }
             startPeriodicGardeningLoop()
             showToast("AI 偏好已保存")
         } catch {
+            guard self.policyStore === policyStore else { return }
             lastErrorMessage = "保存偏好失败：\(error.localizedDescription)"
         }
     }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 未提交写作草稿的本地自动暂存（存放在可重建的 compiled/drafts.json）
+/// 未提交写作草稿的本地自动暂存，存放在 compiled/drafts.json。
 /// 防止 App 意外退出或重启时丢失尚未按 ⌘↩ 写入原始流的内容。
 public struct SavedDraft: Codable, Identifiable, Hashable, Sendable {
     public let id: UUID
@@ -38,7 +38,9 @@ public actor DraftStore {
             return []
         }
         let data = try Data(contentsOf: layout.draftsFileURL)
-        return try decoder.decode([SavedDraft].self, from: data)
+        if let drafts = try? decoder.decode([SavedDraft].self, from: data) { return drafts }
+        // Older builds used Foundation's numeric date encoding when quitting.
+        return try JSONDecoder().decode([SavedDraft].self, from: data)
     }
 
     public func saveDrafts(_ drafts: [SavedDraft]) throws {

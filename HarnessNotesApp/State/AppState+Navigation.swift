@@ -6,16 +6,20 @@ import Observation
 extension AppState {
     // MARK: - 浏览器标签页导航
 
-    /// 以 `WorkspaceTabState` 执行一次标签状态迁移并写回各可观察属性；激活标签变化时重置写作期轻提示状态
-    @discardableResult
-    func mutateTabState<Result>(_ body: (inout WorkspaceTabState<BrowserTab>) -> Result) -> Result {
-        var state = WorkspaceTabState(
+    var workspaceTabState: WorkspaceTabState<BrowserTab> {
+        WorkspaceTabState(
             tabs: tabs,
             activeTabID: activeTabID,
             history: tabHistory,
             historyCursor: historyCursor,
             recentlyClosed: recentlyClosedTabs
         )
+    }
+
+    /// 以 `WorkspaceTabState` 执行一次标签状态迁移并写回各可观察属性；激活标签变化时重置写作期轻提示状态
+    @discardableResult
+    func mutateTabState<Result>(_ body: (inout WorkspaceTabState<BrowserTab>) -> Result) -> Result {
+        var state = workspaceTabState
         let result = body(&state)
         if state.activeTabID != activeTabID {
             ambientRecallTask?.cancel()
@@ -125,7 +129,7 @@ extension AppState {
         }
 
         Task {
-            await capture(content: formatted.markdown, source: .clipper)
+            guard await capture(content: formatted.markdown, source: .clipper) else { return }
             showToast(formatted.isStructuredWebClip ? "已将网页摘录存入随记" : "已将剪贴板内容存入随记")
         }
     }
@@ -174,8 +178,9 @@ extension AppState {
         guard let standardized = ExternalMarkdownFile.canonicalFileURL(for: url) else { return }
         let path = standardized.path
         do {
-            let content = try ExternalMarkdownFile.read(at: standardized)
-            externalFileContents[path] = content
+            if externalDraftLedger.pendingDraft(for: path) == nil {
+                externalFileContents[path] = try ExternalMarkdownFile.read(at: standardized)
+            }
             openOrReuseTab(BrowserTab(kind: .externalFile(path), title: standardized.lastPathComponent))
         } catch {
             lastErrorMessage = "无法打开外部文件「\(standardized.lastPathComponent)」：\(error.localizedDescription)"
@@ -186,13 +191,19 @@ extension AppState {
     func saveExternalFile(path: String, content: String, isAutoSave: Bool = false) -> Bool {
         let url = URL(fileURLWithPath: path)
         do {
-            try ExternalMarkdownFile.write(content, to: url)
+            guard let baseline = externalFileContents[path] else { throw MarkdownWriteConflict() }
+            try ExternalMarkdownFile.write(content, to: url, replacing: baseline)
             externalFileContents[path] = content
             externalDraftLedger.clearDraft(for: path, ifMatching: content)
+            externalConflicts.remove(path)
             if !isAutoSave {
                 showToast("已保存到原文件：\(url.lastPathComponent)")
             }
             return true
+        } catch is MarkdownWriteConflict {
+            externalDraftLedger.markDirty(content, for: path)
+            externalConflicts.insert(path)
+            return false
         } catch {
             externalDraftLedger.markDirty(content, for: path)
             lastErrorMessage = "保存外部文件失败：\(error.localizedDescription)"
@@ -217,27 +228,69 @@ extension AppState {
     }
 
     /// 退出前调用：等笔记和外部文件写完，再结束进程。
-    func flushAllDirtyDocuments() async {
-        flushDraftsAndTabsImmediately()
-        let anchors = anchorSaveLedger.pendingDrafts
-        for (id, content) in anchors {
+    func flushAllDirtyDocuments() async -> Bool {
+        guard await flushDraftsAndTabsImmediately(showError: true) else { return false }
+        let anchorDrafts = anchorSaveLedger.pendingDrafts
+        for (id, content) in anchorDrafts {
             _ = await saveAnchorEdit(anchorID: id, newContent: content, isAutoSave: true)
         }
         let files = externalDraftLedger.pendingDrafts
         for (path, content) in files {
             _ = saveExternalFile(path: path, content: content, isAutoSave: true)
         }
+        if let failed = anchorSaveLedger.pendingDrafts.keys.first,
+           let anchor = anchors.first(where: { $0.id == failed }) {
+            openAnchorTab(anchor)
+            return false
+        }
+        if let failed = externalDraftLedger.pendingDrafts.keys.first {
+            openExternalMarkdownFile(at: URL(fileURLWithPath: failed))
+            return false
+        }
+        return anchorSaveLedger.pendingDrafts.isEmpty
     }
 
-    func reloadExternalFile(path: String) {
+    @discardableResult
+    func reloadExternalFile(path: String, afterExport: Bool = false) -> Bool {
         let url = URL(fileURLWithPath: path)
+        if externalDraftLedger.pendingDraft(for: path) != nil && !afterExport {
+            let confirmation = NSAlert()
+            confirmation.messageText = "载入磁盘版本？"
+            confirmation.informativeText = "这会丢弃当前尚未保存的草稿。"
+            confirmation.addButton(withTitle: "保留草稿")
+            confirmation.addButton(withTitle: "载入磁盘版本")
+            guard confirmation.runModal() == .alertSecondButtonReturn else { return false }
+        }
         do {
             let content = try ExternalMarkdownFile.read(at: url)
             externalFileContents[path] = content
             externalDraftLedger.discardDraft(for: path)
+            externalConflicts.remove(path)
             showToast("已从磁盘重新加载 \(url.lastPathComponent)")
+            return true
         } catch {
             lastErrorMessage = "重新加载失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func exportConflictDraft(_ content: String, original: URL) -> Bool {
+        let panel = NSSavePanel()
+        panel.directoryURL = original.deletingLastPathComponent()
+        panel.nameFieldStringValue = original.deletingPathExtension().lastPathComponent + "-草稿.md"
+        panel.prompt = "另存草稿"
+        guard panel.runModal() == .OK, let destination = panel.url else { return false }
+        guard destination.resolvingSymlinksInPath() != original.resolvingSymlinksInPath() else {
+            lastErrorMessage = "请选择另一个文件名，以保留磁盘上的版本。"
+            return false
+        }
+        do {
+            try ExternalMarkdownFile.write(content, to: destination)
+            showToast("已另存草稿：\(destination.lastPathComponent)")
+            return true
+        } catch {
+            lastErrorMessage = "另存草稿失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -280,8 +333,7 @@ extension AppState {
 
     /// Chrome 级 `⌘1`–`⌘9` 快捷切标签（`⌘9` 固定切至最后一个标签）
     func selectTabAtShortcutIndex(_ oneBasedIndex: Int) {
-        let state = WorkspaceTabState(tabs: tabs, activeTabID: activeTabID, history: tabHistory, historyCursor: historyCursor)
-        if let id = state.tabID(atShortcutIndex: oneBasedIndex) {
+        if let id = workspaceTabState.tabID(atShortcutIndex: oneBasedIndex) {
             selectTab(id)
         }
     }
@@ -301,11 +353,28 @@ extension AppState {
     // MARK: - 悬浮命令栏 (⌘K)
 
     func toggleCommandPalette() {
-        showCommandPalette.toggle()
         if showCommandPalette {
-            commandPaletteQuery = ""
-            commandPaletteHits = []
+            showCommandPalette = false
+            return
         }
+        let window = NSApp.keyWindow
+        commandPalettePreviousResponder = window?.firstResponder as? NSView
+        commandPaletteOriginTab = activeTabID
+        window?.makeFirstResponder(nil)
+        commandPaletteQuery = ""
+        commandPaletteHits = []
+        showCommandPalette = true
+    }
+
+    func restoreFocusAfterCommandPalette() {
+        defer {
+            commandPaletteOriginTab = nil
+            commandPalettePreviousResponder = nil
+        }
+        guard commandPaletteOriginTab == activeTabID,
+              let window = NSApp.keyWindow, let previous = commandPalettePreviousResponder,
+              previous.window === window else { return }
+        window.makeFirstResponder(previous)
     }
 
     func updateCommandPaletteQuery(_ query: String) async {

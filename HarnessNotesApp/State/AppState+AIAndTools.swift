@@ -123,14 +123,15 @@ extension AppState {
     }
 
     /// 将随记一键升级为可编辑的受保护笔记（若已关联过则直接打开该笔记防重复；原随记永久保留于 raw/ 日志中）
-    func promoteRawEntryToAnchor(_ entry: RawEntry) async {
+    @discardableResult
+    func promoteRawEntryToAnchor(_ entry: RawEntry) async -> Bool {
         if let existing = linkedAnchor(forRawEntry: entry) {
             openAnchorTab(existing)
             showToast("已打开关联笔记「\(existing.title)」")
-            return
+            return true
         }
         let content = entry.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return }
+        guard !content.isEmpty else { return false }
         let firstLine = content
             .components(separatedBy: .newlines)
             .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }?
@@ -138,8 +139,11 @@ extension AppState {
             .trimmingCharacters(in: .whitespaces) ?? "随记笔记"
         let title = String(firstLine.prefix(32))
         let markdown = content.hasPrefix("# ") ? content : "# \(title)\n\n\(content)"
-        await createNewAnchorDocument(title: title, content: markdown, sourceRawEntryID: entry.id)
+        guard await createNewAnchorDocument(title: title, content: markdown, sourceRawEntryID: entry.id) != nil else {
+            return false
+        }
         showToast("已转为受保护笔记（原随记仍永久保留）")
+        return true
     }
 
     /// 在新的纯净写作标签页载入某条随记继续扩写
@@ -158,60 +162,36 @@ extension AppState {
 
     // MARK: - 原语 1：动态视图编译（固定 ID，彻底去重）
 
-    func compileIntentInNewTab(query: String, layoutHint: LayoutHint? = nil) async {
+    @discardableResult
+    func compileIntentInNewTab(query: String, layoutHint: LayoutHint? = nil) async -> Bool {
         let finalQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !finalQuery.isEmpty, let viewCompiler else { return }
+        guard !finalQuery.isEmpty, viewCompiler != nil else { return false }
 
         let hint = layoutHint ?? selectedLayoutHint
         selectedLayoutHint = hint
-        isCompilingView = true
-        usedOfflineFallback = false
-
         let placeholder = ViewIntent(query: finalQuery, layoutHint: hint, generatedMarkdown: "")
         savedViews.insert(placeholder, at: 0)
         let newTab = BrowserTab(kind: .dynamicView(placeholder.id), title: finalQuery)
         tabs.append(newTab)
         selectTab(newTab.id)
 
-        let provider = routerConfig.makeLLMProvider(for: routerConfig.reasoningRoute)
-        let embedder = routerConfig.makeEmbeddingProvider()
-
-        do {
-            let compiled = try await viewCompiler.compileView(
-                id: placeholder.id,
-                query: finalQuery,
-                layoutHint: hint,
-                provider: provider,
-                model: routerConfig.reasoningRoute.model,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey
-            ) { [weak self] update in
-                await MainActor.run {
-                    guard let self else { return }
-                    self.usedOfflineFallback = update.usedFallback
-                    self.viewRecalledEntries[placeholder.id] = update.recalledEntries
-                    if let idx = self.savedViews.firstIndex(where: { $0.id == placeholder.id }) {
-                        self.savedViews[idx].generatedMarkdown = update.partialMarkdown
-                        self.savedViews[idx].citedRawIDs = update.recalledEntries.map(\.id)
-                    }
-                }
-            }
-
-            if let idx = savedViews.firstIndex(where: { $0.id == placeholder.id }) {
-                savedViews[idx] = compiled
-            }
-        } catch {
-            lastErrorMessage = "编译视图失败：\(error.localizedDescription)"
-        }
-
-        isCompilingView = false
+        return await generateDynamicView(placeholder, layout: hint)
     }
 
     func recompileActiveView(layoutHint: LayoutHint? = nil) async {
-        guard let view = activeDynamicView, let viewCompiler else { return }
+        guard let view = activeDynamicView else { return }
         let hint = layoutHint ?? view.layoutHint
         selectedLayoutHint = hint
-        isCompilingView = true
+        _ = await generateDynamicView(view, layout: hint)
+    }
+
+    private func generateDynamicView(_ view: ViewIntent, layout hint: LayoutHint) async -> Bool {
+        guard let viewCompiler, compilingViewIDs.insert(view.id).inserted else { return false }
+        defer {
+            if self.viewCompiler === viewCompiler { compilingViewIDs.remove(view.id) }
+        }
+        viewCompilationErrors[view.id] = nil
+        let previousSources = viewRecalledEntries[view.id]
         let provider = routerConfig.makeLLMProvider(for: routerConfig.reasoningRoute)
         let embedder = routerConfig.makeEmbeddingProvider()
 
@@ -226,24 +206,27 @@ extension AppState {
                 embeddingModelKey: routerConfig.activeEmbeddingModelKey
             ) { [weak self] update in
                 await MainActor.run {
-                    guard let self else { return }
-                    self.usedOfflineFallback = update.usedFallback
+                    guard let self, self.viewCompiler === viewCompiler,
+                          let idx = self.savedViews.firstIndex(where: { $0.id == view.id }) else { return }
                     self.viewRecalledEntries[view.id] = update.recalledEntries
-                    if let idx = self.savedViews.firstIndex(where: { $0.id == view.id }) {
-                        self.savedViews[idx].layoutHint = hint
-                        self.savedViews[idx].generatedMarkdown = update.partialMarkdown
-                        self.savedViews[idx].citedRawIDs = update.recalledEntries.map(\.id)
-                    }
+                    self.savedViews[idx].layoutHint = hint
+                    self.savedViews[idx].generatedMarkdown = update.partialMarkdown
+                    self.savedViews[idx].citedRawIDs = update.recalledEntries.map(\.id)
+                    self.savedViews[idx].usedOfflineFallback = update.usedFallback
                 }
             }
-            if let idx = savedViews.firstIndex(where: { $0.id == view.id }) {
-                savedViews[idx] = compiled
-            }
+            guard self.viewCompiler === viewCompiler,
+                  let idx = savedViews.firstIndex(where: { $0.id == view.id }) else { return false }
+            savedViews[idx] = compiled
+            return true
         } catch {
-            lastErrorMessage = "重新编译失败：\(error.localizedDescription)"
+            guard self.viewCompiler === viewCompiler,
+                  let idx = savedViews.firstIndex(where: { $0.id == view.id }) else { return false }
+            savedViews[idx] = view
+            viewRecalledEntries[view.id] = previousSources
+            viewCompilationErrors[view.id] = "生成视图失败。\(error.localizedDescription)"
+            return false
         }
-
-        isCompilingView = false
     }
 
     func pinActiveViewAsAnchor() async {
@@ -252,28 +235,22 @@ extension AppState {
             let doc = try await anchorStore.createAnchor(
                 title: view.query,
                 markdown: view.generatedMarkdown,
-                isLocked: true
+                isLocked: true,
+                referenceRawEntryIDs: view.citedRawIDs
             )
             anchors = try await anchorStore.listAnchors()
             anchorContents[doc.id] = view.generatedMarkdown
             openAnchorTab(doc)
             showToast("已存为受保护笔记（按 ⌘D 可收藏到书签分组）")
         } catch {
-            lastErrorMessage = "固化锚点失败：\(error.localizedDescription)"
+            lastErrorMessage = "保存笔记失败：\(error.localizedDescription)"
         }
     }
 
     // MARK: - 右侧「Harness AI」统一 Agentic 入口（15 项受安全阀约束的应用操作工具）
 
     func submitSidePanelMessage() {
-        guard !isSidePanelBusy else { return }
-        let trimmed = sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        lastSidePanelPrompt = trimmed
-        sidePanelRequestTask?.cancel()
-        sidePanelRequestTask = Task { [weak self] in
-            await self?.sendSidePanelMessage()
-        }
+        _ = startSidePanelRequest()
     }
 
     func stopSidePanelGeneration() {
@@ -292,30 +269,97 @@ extension AppState {
     }
 
     func retryLastSidePanelMessage() {
-        guard !isSidePanelBusy else { return }
-        let fallbackUserText = sidePanelMessages.last(where: { $0.sender == .user })?.text
-            .components(separatedBy: "\n（引用：").first?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let target = !lastSidePanelPrompt.isEmpty ? lastSidePanelPrompt : fallbackUserText
-        guard !target.isEmpty else { return }
-        if let last = sidePanelMessages.last, last.sender == .assistant {
-            sidePanelMessages.removeLast()
+        guard !isSidePanelBusy,
+              let userIndex = sidePanelMessages.lastIndex(where: { $0.sender == .user }) else { return }
+        let userMessage = sidePanelMessages[userIndex]
+        let previousRequest = userMessage.userRequest
+        let prompt = previousRequest?.prompt ?? userMessage.text.components(separatedBy: "\n（引用：").first ?? ""
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if let previousRequest {
+            attachedMentions = previousRequest.mentions
+            referencedTabIDs = previousRequest.referencedTabIDs
         }
-        if let last = sidePanelMessages.last, last.sender == .user {
-            sidePanelMessages.removeLast()
-        }
-        sidePanelInput = target
+        sidePanelMessages.removeSubrange(userIndex...)
+        sidePanelInput = prompt
         submitSidePanelMessage()
     }
 
     func sendSidePanelMessage() async {
-        guard !isSidePanelBusy else { return }
-        let prompt = sidePanelInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
-        // 停止或切换会话后，旧请求的迟到 chunk / 工具回调 / 错误都以此令牌校验并丢弃
-        guard let requestToken = sidePanelRequestGate.begin() else { return }
-        lastSidePanelPrompt = prompt
-        sidePanelInput = ""
+        guard !Task.isCancelled else { return }
+        await waitForSidePanelTask(startSidePanelRequest())
+    }
+
+    func sendSidePanelSelectionEdit(anchor: AnchorDocument, instruction: String, label: String) async {
+        guard !Task.isCancelled else { return }
+        await waitForSidePanelTask(startSidePanelTask { state, token in
+            let response = AISidePanelMessage(sender: .assistant, text: "")
+            state.sidePanelMessages.append(AISidePanelMessage(sender: .user, text: label))
+            state.sidePanelMessages.append(response)
+            let result = await state.submitAnchorEditSuggestion(for: anchor, instruction: instruction)
+            guard state.sidePanelRequestGate.isCurrent(token),
+                  let index = state.sidePanelMessages.firstIndex(where: { $0.id == response.id }) else { return }
+            if Task.isCancelled {
+                state.sidePanelMessages[index].text = "（已停止生成）"
+            } else {
+                state.sidePanelMessages[index].text = result.ok
+                    ? "已针对选中段落生成行内修改建议。"
+                    : "生成修改建议失败：\(result.output)"
+                state.sidePanelMessages[index].toolTraces = [AgentToolTrace(result: result)]
+            }
+            state.persistCurrentChatSession()
+        })
+    }
+
+    private func waitForSidePanelTask(_ task: Task<Void, Never>?) async {
+        guard let task else { return }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func startSidePanelRequest() -> Task<Void, Never>? {
+        let input = sidePanelInput
+        let prompt = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return nil }
+        let contextMode = aiAgentMode
+        let currentAnchor = activeAnchor
+        let sharesCurrentAnchor = shareActiveTabContext
+        return startSidePanelTask { state, requestToken in
+            await state.runSidePanelRequest(
+                prompt: prompt, input: input, contextMode: contextMode, token: requestToken,
+                currentAnchor: currentAnchor, sharesCurrentAnchor: sharesCurrentAnchor
+            )
+        }
+    }
+
+    private func startSidePanelTask(
+        _ operation: @escaping @MainActor (AppState, StreamingRequestGate.Token) async -> Void
+    ) -> Task<Void, Never>? {
+        guard !isSidePanelBusy, let token = sidePanelRequestGate.begin() else { return nil }
+        isSidePanelBusy = true
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if sidePanelRequestGate.finish(token) {
+                    sidePanelRequestTask = nil
+                    isSidePanelBusy = false
+                }
+            }
+            guard sidePanelRequestGate.isCurrent(token), !Task.isCancelled else { return }
+            await operation(self, token)
+        }
+        sidePanelRequestTask = task
+        return task
+    }
+
+    private func runSidePanelRequest(
+        prompt: String, input: String, contextMode: AIAgentMode, token requestToken: StreamingRequestGate.Token,
+        currentAnchor: AnchorDocument?, sharesCurrentAnchor: Bool
+    ) async {
+        guard sidePanelRequestGate.isCurrent(requestToken), !Task.isCancelled else { return }
+        if sidePanelInput == input { sidePanelInput = "" }
         sidePanelSection = .chat
 
         let refTitles = tabs
@@ -327,41 +371,30 @@ extension AppState {
         let displayText = uniqueMentionLabels.isEmpty
             ? prompt
             : "\(prompt)\n（引用：\(uniqueMentionLabels.joined(separator: " "))）"
-        sidePanelMessages.append(AISidePanelMessage(sender: .user, text: displayText))
+        let userRequest = AISidePanelMessage.UserRequest(
+            prompt: prompt, mentions: attachedMentions, referencedTabIDs: referencedTabIDs,
+            anchorID: sharesCurrentAnchor ? currentAnchor?.id : nil
+        )
+        sidePanelMessages.append(AISidePanelMessage(sender: .user, text: displayText, userRequest: userRequest))
 
-        isSidePanelBusy = true
-        defer {
-            if sidePanelRequestGate.finish(requestToken) {
-                isSidePanelBusy = false
-            }
-        }
-
-        let provider = routerConfig.makeLLMProvider(for: routerConfig.reasoningRoute)
-        let embedder = routerConfig.makeEmbeddingProvider()
-
-        // 1. 语义 + 关键词混合召回相关历史随记作为背景上下文
-        var recalled: [RawEntry] = []
-        if let ingestion {
-            let hits = (try? await ingestion.hybridSearch(
-                query: prompt,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey,
-                limit: 6
-            )) ?? []
-            recalled = hits.map(\.entry)
-        }
-        if recalled.isEmpty {
-            recalled = Array(entries.prefix(5))
-        }
-        sidePanelCitedEntries = recalled
-
-        // 2. 构建实时工作区快照（严格遵循「是否共享当前页」与 `@` 显式引用）
-        let snapshot = buildWorkspaceSnapshot()
+        let route = routerConfig.reasoningRoute
+        let provider = routerConfig.makeLLMProvider(for: route)
+        let allowTools = contextMode == .auto
+        let references = resolveSidePanelReferences()
+        let snapshot = allowTools
+            ? buildWorkspaceSnapshot(references: references)
+            : HarnessWorkspaceSnapshot(activeTabDescription: "", referencedContexts: references)
 
         let historyMessages: [LLMMessage] = sidePanelMessages.dropLast().compactMap { m in
             switch m.sender {
-            case .user: return LLMMessage(role: .user, content: m.text)
+            case .user:
+                let prompt = allowTools ? m.text : m.userRequest?.prompt ?? m.text.components(separatedBy: "\n（引用：").first ?? ""
+                return LLMMessage(role: .user, content: prompt)
             case .assistant:
+                if !allowTools {
+                    guard m.contextMode == .chatOnly else { return nil }
+                    return LLMMessage(role: .assistant, content: m.text)
+                }
                 let traceHeader = m.toolTraces.isEmpty
                     ? ""
                     : m.toolTraces.map { "[\($0.ok ? "已执行" : "失败"):\($0.summary)]" }.joined(separator: " ") + "\n"
@@ -377,20 +410,82 @@ extension AppState {
                 sender: .assistant,
                 text: "",
                 promotableIntentQuery: prompt,
-                citedEntries: recalled
+                contextMode: contextMode
             )
         )
 
+        let editTargets = AnchorChatEditIntent.namedTargets(in: prompt)
+        if let editIntent = AnchorChatEditIntent.recognize(prompt),
+           currentAnchor != nil || !editTargets.isEmpty {
+            let operation: AgentToolExecutionResult
+            let matchingAnchors = editTargets.isEmpty
+                ? (sharesCurrentAnchor ? anchors.filter { $0.id == currentAnchor?.id } : [])
+                : anchors.filter { doc in editTargets.contains { $0.caseInsensitiveCompare(doc.title) == .orderedSame } }
+            if !allowTools {
+                operation = AgentToolExecutionResult(
+                    toolName: "anchor_edit", ok: false, summary: "未执行笔记修改",
+                    output: "「仅对话与手动引用」模式不操作笔记。切到「自动」后可重新发送。"
+                )
+            } else if editTargets.count <= 1, matchingAnchors.count == 1, let target = matchingAnchors.first {
+                let earlierRequests = sidePanelMessages.dropLast(2).compactMap { message -> String? in
+                    guard let request = message.userRequest, request.anchorID == target.id else { return nil }
+                    return request.prompt
+                }.suffix(2)
+                let instruction = earlierRequests.isEmpty ? prompt : """
+                本轮要求：\(prompt)
+
+                同一笔记的前序要求（仅在本轮明确承接时参考，本轮要求优先）：
+                \(earlierRequests.joined(separator: "\n"))
+                """
+                if editIntent == .direct && !target.isLocked {
+                    operation = await applyDirectAnchorEdit(for: target, instruction: instruction)
+                } else {
+                    operation = await submitAnchorEditSuggestion(for: target, instruction: instruction)
+                }
+            } else {
+                operation = AgentToolExecutionResult(
+                    toolName: "anchor_edit", ok: false, summary: "未找到唯一的目标笔记",
+                    output: "请打开并共享要修改的笔记，或用《笔记标题》指定唯一目标。"
+                )
+            }
+            guard sidePanelRequestGate.isCurrent(requestToken),
+                  let index = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) else { return }
+            sidePanelMessages[index].text = operation.output.isEmpty ? operation.summary : operation.output
+            sidePanelMessages[index].toolTraces = [AgentToolTrace(result: operation)]
+            sidePanelMessages[index].promotableIntentQuery = nil
+            sidePanelCitedEntries = []
+            persistCurrentChatSession()
+            return
+        }
+
         let engine = AgentHarnessEngine(maxSteps: 5)
         do {
+            let recalled: [RawEntry]
+            if allowTools, let ingestion {
+                let hits = (try? await ingestion.hybridSearch(
+                    query: prompt,
+                    embeddingProvider: routerConfig.makeEmbeddingProvider(),
+                    embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                    limit: 6
+                )) ?? []
+                recalled = hits.isEmpty ? Array(entries.prefix(5)) : hits.map(\.entry)
+            } else {
+                recalled = []
+            }
+            guard sidePanelRequestGate.isCurrent(requestToken) else { return }
+            try Task.checkCancellation()
+            sidePanelCitedEntries = recalled
+            if let index = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) {
+                sidePanelMessages[index].citedEntries = recalled
+            }
             let result = try await engine.runTurn(
                 userPrompt: prompt,
                 workspaceSnapshot: snapshot,
                 recalledEntries: recalled,
                 conversationHistory: historyMessages,
                 provider: provider,
-                model: routerConfig.reasoningRoute.model,
-                allowTools: aiAgentMode == .auto,
+                model: route.model,
+                allowTools: allowTools,
                 executeTool: { [weak self] call in
                     guard let self else {
                         return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "应用上下文不可用", output: "")
@@ -420,6 +515,7 @@ extension AppState {
             )
 
             guard sidePanelRequestGate.isCurrent(requestToken) else { return }
+            try Task.checkCancellation()
             if let idx = sidePanelMessages.firstIndex(where: { $0.id == assistantMsgID }) {
                 let trimmed = result.finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty && result.toolTraces.isEmpty {
@@ -448,7 +544,6 @@ extension AppState {
             }
             persistCurrentChatSession()
         }
-        sidePanelRequestTask = nil
     }
 
     // MARK: - 会话历史管理、@ 跨文档提及与 Agent 操作视觉高亮
@@ -458,34 +553,45 @@ extension AppState {
         persistCurrentChatSession()
         activeChatSessionID = UUID()
         sidePanelMessages = []
-        attachedMentions = []
-        referencedTabIDs = []
-        shareActiveTabContext = true
+        resetSidePanelComposer()
     }
 
     func selectChatSession(_ sessionID: UUID) {
+        guard sessionID != activeChatSessionID,
+              let target = chatSessions.first(where: { $0.id == sessionID }) else { return }
         stopSidePanelGeneration()
         persistCurrentChatSession()
-        guard let target = chatSessions.first(where: { $0.id == sessionID }) else { return }
         activeChatSessionID = target.id
         sidePanelMessages = target.messages
-        attachedMentions = []
+        resetSidePanelComposer()
+        sidePanelCitedEntries = target.messages.last(where: { $0.sender == .assistant })?.citedEntries ?? []
         sidePanelSection = .chat
     }
 
     func deleteChatSession(_ sessionID: UUID) {
-        chatSessions.removeAll { $0.id == sessionID }
         if activeChatSessionID == sessionID {
+            stopSidePanelGeneration()
             activeChatSessionID = UUID()
             sidePanelMessages = []
+            resetSidePanelComposer()
         }
+        chatSessions.removeAll { $0.id == sessionID }
         saveChatSessionsToDisk()
     }
 
     func clearCurrentChatSession() {
+        stopSidePanelGeneration()
         sidePanelMessages = []
+        resetSidePanelComposer()
         chatSessions.removeAll { $0.id == activeChatSessionID }
         saveChatSessionsToDisk()
+    }
+
+    private func resetSidePanelComposer() {
+        sidePanelInput = ""
+        attachedMentions = []
+        referencedTabIDs = []
+        sidePanelCitedEntries = []
     }
 
     func persistCurrentChatSession() {
@@ -652,7 +758,7 @@ extension AppState {
         activeTab?.title ?? "写作"
     }
 
-    private func buildWorkspaceSnapshot() -> HarnessWorkspaceSnapshot {
+    private func buildWorkspaceSnapshot(references: [(title: String, content: String)]) -> HarnessWorkspaceSnapshot {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
 
@@ -728,36 +834,53 @@ extension AppState {
             )
         }
 
+        var policyParts: [String] = []
+        if !policy.styleRules.isEmpty {
+            policyParts.append("写作风格：" + policy.styleRules.joined(separator: "；"))
+        }
+        if !policy.clusteringRules.isEmpty {
+            policyParts.append("归类偏好：" + policy.clusteringRules.joined(separator: "；"))
+        }
+
+        return HarnessWorkspaceSnapshot(
+            activeTabDescription: shareActiveTabContext ? activeDesc : "（已暂停共享当前页内容）",
+            activeAnchorTitle: shareActiveTabContext ? activeAnchorTitle : nil,
+            activeAnchorContentPreview: shareActiveTabContext ? activeAnchorPreview : nil,
+            activeDynamicViewQuery: shareActiveTabContext ? activeViewQuery : nil,
+            currentDraftPreview: (shareActiveTabContext && activeTab?.kind == .write) ? currentWritingDraft : "",
+            openTabs: tabSummaries,
+            anchors: anchorSummaries,
+            recentEntries: rawSummaries,
+            bookmarkFolders: bookmarkFolders.map(\.name),
+            referencedContexts: references,
+            policySummary: policyParts.joined(separator: "\n")
+        )
+    }
+
+    private func resolveSidePanelReferences() -> [(title: String, content: String)] {
+        func contentForReferencedTab(_ tab: BrowserTab) -> String? {
+            switch tab.kind {
+            case .anchor(let id): return pendingAnchorDraft(anchorID: id) ?? anchorContents[id]
+            case .dynamicView(let id): return savedViews.first { $0.id == id }?.generatedMarkdown
+            case .write: return draftsByTabID[tab.id]
+            case .externalFile(let path): return pendingExternalDraft(path: path) ?? externalFileContents[path]
+            default: return nil
+            }
+        }
+
         var refContexts: [(title: String, content: String)] = tabs
             .filter { referencedTabIDs.contains($0.id) && $0.id != activeTabID }
             .compactMap { tab in
-                switch tab.kind {
-                case .anchor(let id):
-                    return (tab.title, anchorContents[id] ?? "")
-                case .dynamicView(let id):
-                    return (tab.title, savedViews.first { $0.id == id }?.generatedMarkdown ?? "")
-                case .write:
-                    return (tab.title, draftsByTabID[tab.id] ?? "")
-                default:
-                    return nil
-                }
+                guard let content = contentForReferencedTab(tab) else { return nil }
+                return (tab.title, content)
             }
 
         // 解析用户通过 `@` 或 `+` 显式引用的多标签页 / 笔记 / 书签分组 / 随记
         for mention in attachedMentions {
             switch mention {
             case .openTab(let id, let title):
-                if let tab = tabs.first(where: { $0.id == id }) {
-                    switch tab.kind {
-                    case .anchor(let aid):
-                        refContexts.append((title, anchorContents[aid] ?? ""))
-                    case .dynamicView(let vid):
-                        refContexts.append((title, savedViews.first { $0.id == vid }?.generatedMarkdown ?? ""))
-                    case .write:
-                        refContexts.append((title, draftsByTabID[tab.id] ?? ""))
-                    default:
-                        break
-                    }
+                if let tab = tabs.first(where: { $0.id == id }), let content = contentForReferencedTab(tab) {
+                    refContexts.append((title, content))
                 }
             case .anchor(let id, let title):
                 refContexts.append((title, anchorContents[id] ?? ""))
@@ -784,30 +907,6 @@ extension AppState {
             }
         }
 
-        var policyParts: [String] = []
-        if !policy.styleRules.isEmpty {
-            policyParts.append("写作风格：" + policy.styleRules.joined(separator: "；"))
-        }
-        if !policy.clusteringRules.isEmpty {
-            policyParts.append("归类偏好：" + policy.clusteringRules.joined(separator: "；"))
-        }
-
-        let effectiveActiveDesc = shareActiveTabContext
-            ? activeDesc
-            : "（用户已手动暂停共享当前页上下文，请勿假设正在编辑当前页，仅依据对话与 @ 显式引用回答）"
-
-        return HarnessWorkspaceSnapshot(
-            activeTabDescription: effectiveActiveDesc,
-            activeAnchorTitle: shareActiveTabContext ? activeAnchorTitle : nil,
-            activeAnchorContentPreview: shareActiveTabContext ? activeAnchorPreview : nil,
-            activeDynamicViewQuery: shareActiveTabContext ? activeViewQuery : nil,
-            currentDraftPreview: (shareActiveTabContext && activeTab?.kind == .write) ? currentWritingDraft : "",
-            openTabs: tabSummaries,
-            anchors: anchorSummaries,
-            recentEntries: rawSummaries,
-            bookmarkFolders: bookmarkFolders.map(\.name),
-            referencedContexts: refContexts,
-            policySummary: policyParts.joined(separator: "\n")
-        )
+        return refContexts
     }
 }

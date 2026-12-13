@@ -68,6 +68,9 @@ struct MarkdownEditorView: View {
     var scrollToOffsetRequest: (id: Int, offset: Int)? = nil
     var shouldSuppressAutoCompletion: (() -> Bool)? = nil
     var onGhostActivityChange: ((Bool) -> Void)? = nil
+    var onSourceCaretChange: ((Int) -> Void)? = nil
+    var restoreCaretRequest: (id: UUID, offset: Int)? = nil
+    var editingSession: VisualEditSession? = nil
 
     @StateObject private var controller = MarkdownEditorController()
     @State private var slashState: SlashTriggerState?
@@ -193,7 +196,8 @@ struct MarkdownEditorView: View {
                                 onSelectionStatsChange?(newBubble?.selectedText.count ?? 0)
                             },
                             onCaretOffsetChange: { offset in
-                                caretOffset = offset
+                                if preferences.showOutline { caretOffset = offset }
+                                onSourceCaretChange?(offset)
                             },
                             authorshipTracker: authorshipTracker,
                             authorshipRevision: authorshipRevision,
@@ -203,7 +207,9 @@ struct MarkdownEditorView: View {
                             focusedSuggestionRange: focusedSuggestionRange,
                             scrollToOffsetRequest: scrollToOffsetRequest,
                             shouldSuppressAutoCompletion: shouldSuppressAutoCompletion,
-                            onGhostActivityChange: onGhostActivityChange
+                            onGhostActivityChange: onGhostActivityChange,
+                            restoreCaretRequest: restoreCaretRequest,
+                            editingSession: editingSession
                         )
 
                         // 选中悬浮格式与 AI 工具条
@@ -384,6 +390,8 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
     let scrollToOffsetRequest: (id: Int, offset: Int)?
     let shouldSuppressAutoCompletion: (() -> Bool)?
     let onGhostActivityChange: ((Bool) -> Void)?
+    let restoreCaretRequest: (id: UUID, offset: Int)?
+    let editingSession: VisualEditSession?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -406,6 +414,8 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
         textView.isSelectable = true
         textView.isRichText = false
         textView.allowsUndo = true
+        textView.editingSession = editingSession
+        editingSession?.connectDocument($text)
         textView.drawsBackground = false
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
@@ -455,6 +465,7 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
         context.coordinator.lastAuthorshipRevision = authorshipRevision
         controller.textView = textView
 
+        context.coordinator.lastCommittedString = text
         textView.string = text
         LiveMarkdownStyler.apply(
             to: textView,
@@ -488,6 +499,7 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
+        editingSession?.connectDocument($text)
         guard let textView = scrollView.documentView as? HarnessTextView else { return }
 
         // 关键保护：中文/日文 IME 正在组词（存在带下划线的拼音 markedText）时，
@@ -568,6 +580,16 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
             context.coordinator.lastScrollRequestID = req.id
             let safeOffset = min(max(0, req.offset), (textView.string as NSString).length)
             textView.scrollRangeToVisible(NSRange(location: safeOffset, length: 0))
+        }
+        if let request = restoreCaretRequest, request.id != context.coordinator.lastCaretRequestID {
+            context.coordinator.lastCaretRequestID = request.id
+            let offset = min(max(0, request.offset), (textView.string as NSString).length)
+            let caret = NSRange(location: offset, length: 0)
+            textView.setSelectedRange(caret)
+            textView.scrollRangeToVisible(caret)
+            if autoFocus, textView.window?.firstResponder !== textView {
+                textView.window?.makeFirstResponder(textView)
+            }
         }
         textView.updateEditorialInsets(forWidth: scrollView.bounds.width, viewportHeight: scrollView.bounds.height)
     }

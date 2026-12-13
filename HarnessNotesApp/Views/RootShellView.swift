@@ -1188,19 +1188,13 @@ private struct ExternalFileEditorView: View {
     @Bindable var appState: AppState
     let filePath: String
 
-    private enum ViewMode: String, CaseIterable {
-        case edit = "编辑"
-        case split = "分屏"
-        case read = "阅读"
-    }
-
     @State private var draftContent: String = ""
     @State private var saveState: SaveState = .saved
     @State private var autoSaveTask: Task<Void, Never>?
     @State private var selectedCharCount: Int = 0
     @State private var showAppearancePopover: Bool = false
-    @State private var viewMode: ViewMode = .edit
-    @State private var previewViewportHeight: CGFloat = 0
+    @State private var viewMode: EditorViewMode = .source
+    @State private var visualSession = VisualEditSession()
 
     private enum SaveState {
         case saved, dirty, saving
@@ -1258,11 +1252,7 @@ private struct ExternalFileEditorView: View {
                     WritingAppearancePopover(appState: appState)
                 }
 
-                Button("重新加载") {
-                    appState.reloadExternalFile(path: filePath)
-                    draftContent = appState.externalFileContents[filePath] ?? ""
-                    saveState = .saved
-                }
+                Button("重新加载") { reloadFromDisk() }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
@@ -1286,22 +1276,10 @@ private struct ExternalFileEditorView: View {
                 .foregroundStyle(.secondary)
                 .help("另存一份副本到 HarnessVault 作为受保护笔记")
 
-                HStack(spacing: 2) {
-                    ForEach(ViewMode.allCases, id: \.self) { m in
-                        Button {
-                            if viewMode != .read && m == .read && draftContent != diskContent {
-                                saveNow(isAutoSave: true)
-                            }
-                            viewMode = m
-                        } label: {
-                            Text(m.rawValue)
-                                .font(.system(size: 11, weight: viewMode == m ? .semibold : .regular))
-                                .foregroundStyle(viewMode == m ? .primary : .secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(viewMode == m ? Color.primary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
+                EditorViewModePicker(mode: $viewMode) { next in
+                    visualSession.transferPosition(from: viewMode, to: next)
+                    if viewMode != .visual && next == .visual && draftContent != diskContent {
+                        saveNow(isAutoSave: true)
                     }
                 }
 
@@ -1325,8 +1303,16 @@ private struct ExternalFileEditorView: View {
 
             Rectangle().fill(HarnessTheme.hairline).frame(height: 1)
 
+            if appState.externalConflicts.contains(filePath) {
+                MarkdownConflictBanner {
+                    if appState.exportConflictDraft(draftContent, original: fileURL) {
+                        reloadFromDisk(afterExport: true)
+                    }
+                }
+            }
+
             switch viewMode {
-            case .read:
+            case .visual:
                 previewPane
             case .split:
                 HSplitView {
@@ -1335,7 +1321,7 @@ private struct ExternalFileEditorView: View {
                     previewPane
                         .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
                 }
-            case .edit:
+            case .source:
                 editorPane
             }
         }
@@ -1370,50 +1356,37 @@ private struct ExternalFileEditorView: View {
             }
         }
         .onChange(of: diskContent) { _, newValue in
-            if saveState == .saved && draftContent != newValue {
+            if appState.pendingExternalDraft(path: filePath) == nil && draftContent != newValue {
                 draftContent = newValue
+                saveState = .saved
             }
         }
     }
 
+    private func resolveExternalAsset(_ path: String) -> URL? {
+        let directory = fileURL.deletingLastPathComponent()
+        if let candidate = AssetStore.resolveRelativeURL(path, inside: directory) {
+            return candidate
+        }
+        return appState.resolveAssetURL(for: path)
+    }
+
     private var previewPane: some View {
-        ScrollView {
-            RenderedMarkdownBlocks(
-                markdown: draftContent,
-                resolveAssetURL: { rel in
-                    let candidate = fileURL.deletingLastPathComponent().appendingPathComponent(rel)
-                    return FileManager.default.fileExists(atPath: candidate.path)
-                        ? candidate
-                        : appState.resolveAssetURL(for: rel)
-                },
-                onToggleTaskLine: { lineIdx in
-                    toggleTaskCheckbox(atLine: lineIdx)
-                },
-                onCopyCode: { code in
-                    appState.copyMarkdownToPasteboard(code)
-                },
-                onMarkdownChange: { updated in
-                    draftContent = updated
-                }
-            )
-            .padding(.horizontal, viewMode == .split ? 28 : 48)
-            .padding(.vertical, 28)
-            .frame(maxWidth: 880, alignment: .leading)
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: previewViewportHeight, alignment: .top)
-            .contentShape(Rectangle())
-            // 正文行单击原地编辑、表格单元格单击直编由子视图优先响应；这里只接住空白纸面（页边与文末）的双击
-            .onTapGesture(count: 2) {
-                guard viewMode == .read else { return }
-                viewMode = .edit
-            }
-        }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.height
-        } action: { height in
-            previewViewportHeight = height
-        }
-        .background(HarnessTheme.paperBackground)
+        VisualMarkdownCanvas(
+            session: visualSession,
+            markdown: $draftContent,
+            horizontalPadding: viewMode == .split ? 28 : 48,
+            verticalPadding: 28,
+            maxContentWidth: 880,
+            resolveAssetURL: { rel in
+                resolveExternalAsset(rel)
+            },
+            saveImage: { VisualEditSession.saveImageBesideDocument(fileURL, data: $0, extension: $1) },
+            openWikiLink: { appState.openWikiLink(title: $0) },
+            openDocument: { appState.openExternalMarkdownFile(at: $0) },
+            autoFocus: viewMode == .visual || !visualSession.prefersSourceFocusInSplit,
+            showOutline: viewMode == .visual && appState.editorPrefs.showOutline
+        )
     }
 
     private var editorPane: some View {
@@ -1422,18 +1395,14 @@ private struct ExternalFileEditorView: View {
                 text: $draftContent,
                 placeholder: "编辑外部 Markdown 文件（⌘S 写回原路径）…",
                 isEditable: true,
-                autoFocus: true,
+                autoFocus: viewMode == .source || visualSession.prefersSourceFocusInSplit,
                 preferences: appState.editorPrefs,
                 completionSettings: appState.completionSettings,
                 topVerticalInset: 28,
                 wikiLinkSuggestions: appState.wikiLinkSuggestions,
                 tagSuggestions: appState.knownVaultTags,
                 resolveAssetURL: { rel in
-                    let base = fileURL.deletingLastPathComponent()
-                    let candidate = base.appendingPathComponent(rel)
-                    return FileManager.default.fileExists(atPath: candidate.path)
-                        ? candidate
-                        : appState.resolveAssetURL(for: rel)
+                    resolveExternalAsset(rel)
                 },
                 onCommandEnter: {
                     saveNow(isAutoSave: false)
@@ -1464,7 +1433,10 @@ private struct ExternalFileEditorView: View {
                         manualTrigger: manual,
                         onPartial: onPartial
                     )
-                }
+                },
+                onSourceCaretChange: { visualSession.sourceCaretOffset = $0 },
+                restoreCaretRequest: visualSession.sourceLocation,
+                editingSession: visualSession
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(HarnessTheme.paperBackground)
@@ -1485,19 +1457,6 @@ private struct ExternalFileEditorView: View {
         }
     }
 
-    private func toggleTaskCheckbox(atLine index: Int) {
-        var lines = draftContent.components(separatedBy: "\n")
-        guard lines.indices.contains(index) else { return }
-        if let r = lines[index].range(of: "[ ]") {
-            lines[index].replaceSubrange(r, with: "[x]")
-        } else if let r = lines[index].range(of: "[x]") ?? lines[index].range(of: "[X]") {
-            lines[index].replaceSubrange(r, with: "[ ]")
-        } else {
-            return
-        }
-        draftContent = lines.joined(separator: "\n")
-    }
-
     private func saveNow(isAutoSave: Bool) {
         autoSaveTask?.cancel()
         let contentToSave = draftContent
@@ -1506,5 +1465,29 @@ private struct ExternalFileEditorView: View {
         let ok = appState.saveExternalFile(path: filePath, content: contentToSave, isAutoSave: isAutoSave)
         guard draftContent == contentToSave else { return }
         saveState = ok ? .saved : .dirty
+    }
+
+    private func reloadFromDisk(afterExport: Bool = false) {
+        guard appState.reloadExternalFile(path: filePath, afterExport: afterExport) else { return }
+        autoSaveTask?.cancel()
+        draftContent = diskContent
+        saveState = .saved
+    }
+}
+
+struct MarkdownConflictBanner: View {
+    let onExport: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Label("磁盘上的文件已变更。你的草稿仍在这里。", systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.primary)
+            Spacer()
+            Button("另存草稿并载入磁盘版本…", action: onExport)
+        }
+        .font(.callout)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 8)
+        .background(.orange.opacity(0.12))
     }
 }

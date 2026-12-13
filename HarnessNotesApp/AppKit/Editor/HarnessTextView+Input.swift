@@ -12,6 +12,12 @@ extension HarnessTextView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+        if key == "z", isEditable, !hasMarkedText(), let editingSession,
+           flags == .command || flags == [.command, .shift] {
+            editingSession.performHistoryStep(redo: flags.contains(.shift))
+            return true
+        }
+
         if key == "f" && flags == .command {
             performTextFinderAction(NSTextFinder.Action.showFindInterface)
             return true

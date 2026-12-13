@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src harness-asset: data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>可视化编辑</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #fcfcfb;
+      --ink: #262624;
+      --subtle: #eeeef0;
+      --hairline: #dededf;
+      --accent: #316ac7;
+      --active: #e1eaf9;
+      --measure: 840px;
+      --horizontal: 42px;
+      --vertical: 30px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --paper: #222324; --ink: #e8e6e3; --subtle: #313235; --hairline: #444549; --accent: #9bbcff; --active: #343f55; }
+    }
+    * { box-sizing: border-box }
+    [hidden] { display: none !important }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 15.5px/1.68 -apple-system, sans-serif }
+    .controls {
+      position: sticky; top: 0; z-index: 2; display: flex; align-items: center; flex-wrap: wrap;
+      gap: 6px; padding: 6px clamp(12px, 3vw, 38px); border-bottom: 1px solid var(--hairline);
+      background: var(--paper); font-size: 12px;
+    }
+    .group { display: flex; align-items: center; gap: 3px; padding-inline-end: 5px; border-inline-end: 1px solid var(--hairline) }
+    button, select { color: inherit; font: inherit; border: 0; background: transparent; padding: 3px 7px; border-radius: 5px }
+    button:hover, select:hover { background: var(--subtle) }
+    button:disabled { opacity: .32 }
+    button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--accent) }
+    button[aria-pressed=true] { background: var(--active); color: var(--accent) }
+    details.menu { position: relative; padding-inline: 4px; cursor: default }
+    details.menu > summary { padding: 3px 5px }
+    .dropdown { position: absolute; top: 100%; left: 0; min-width: 142px; padding: 5px; background: var(--paper); border: 1px solid var(--hairline); border-radius: 7px; box-shadow: 0 5px 18px #0002 }
+    .dropdown button { width: 100%; text-align: start }
+    #find-panel { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 3px; padding-block: 3px }
+    #find-panel .replace-controls { display: none; gap: 3px; align-items: center }
+    #find-panel.show-replace .replace-controls { display: flex; flex-wrap: wrap }
+    #find-panel input { min-width: 76px; width: 128px }
+    input, textarea { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--hairline); border-radius: 5px; padding: 4px 7px }
+    #find-count { color: var(--ink); opacity: .66; white-space: nowrap }
+    #object-dialog { width: min(360px, calc(100% - 34px)); padding: 16px; color: var(--ink); background: var(--paper); border: 1px solid var(--hairline); border-radius: 12px; box-shadow: 0 12px 32px #0003; font-size: 13px }
+    #object-dialog::backdrop { background: #0004 }
+    #object-dialog h2 { font-size: 16px; margin: 0 0 8px }
+    .object-fields { display: grid; gap: 8px }
+    .object-fields label { display: grid; gap: 3px }
+    .object-actions, .dialog-footer { display: flex; flex-wrap: wrap; gap: 4px; margin-block-start: 10px }
+    .dialog-footer { justify-content: flex-end }
+    .dialog-footer button:last-child { background: var(--active); color: var(--accent) }
+    #visual-status { position: fixed; z-index: 3; inset: auto 12px 12px auto; max-width: calc(100% - 24px); padding: 6px 10px; background: var(--paper); border: 1px solid var(--hairline); border-radius: 6px; font-size: 12px }
+    #quick-insert { position: fixed; z-index: 4; display: grid; gap: 1px; min-width: 116px; padding: 4px; color: var(--ink); background: var(--paper); border: 1px solid var(--hairline); border-radius: 7px; box-shadow: 0 4px 12px #0002; font-size: 12px }
+    #quick-insert button { text-align: start }
+    #quick-insert button[aria-current="true"] { color: var(--accent); background: var(--active) }
+    .paper { margin-inline: auto; max-width: calc(var(--measure) + var(--horizontal) * 2); padding: var(--vertical) clamp(14px, 6vw, var(--horizontal)) 90px }
+    #outline { flex: 1 0 100%; max-height: min(32vh, 220px); overflow-y: auto; padding: 4px 0 0; border-top: 1px solid var(--hairline); font-size: 12px }
+    #outline button { display: block; width: 100%; text-align: start }
+    #outline button[aria-current="location"] { color: var(--accent); background: var(--active) }
+    #outline span { display: block; padding: 3px 7px; opacity: .7 }
+    #metadata { margin-bottom: 20px; color: var(--accent); font-size: 12px }
+    #metadata pre { overflow: auto; color: var(--ink) }
+    .ProseMirror { outline: none; overflow-wrap: anywhere; min-height: 55vh }
+    .ProseMirror > :first-child { margin-top: 0 }
+    .ProseMirror p { margin-block: 0 .8em; white-space: normal }
+    .ProseMirror h1, .ProseMirror h2, .ProseMirror h3 { line-height: 1.25; margin: 1.25em 0 .55em }
+    .ProseMirror h1 { font-size: 2em }
+    .ProseMirror h2 { font-size: 1.5em }
+    .ProseMirror h3 { font-size: 1.24em }
+    .ProseMirror blockquote { margin-inline: 0; padding-inline: 12px; border-inline-start: 3px solid var(--hairline) }
+    .ProseMirror pre, .ProseMirror code { font-family: ui-monospace, monospace; background: var(--subtle); border-radius: 4px }
+    .ProseMirror pre { overflow: auto; padding: 12px; white-space: pre }
+    .ProseMirror code { padding-inline: .18em; font-size: .9em }
+    .ProseMirror pre[data-language]:not([data-language=""])::before { content: attr(data-language); display: block; font: 11px -apple-system, sans-serif; opacity: .65; margin-bottom: 8px }
+    .ProseMirror a { color: var(--accent) }
+    .ProseMirror ul, .ProseMirror ol { padding-inline-start: 1.55em; margin-block: .28em .85em }
+    .ProseMirror li p { margin-block: 0 .25em }
+    .ProseMirror hr { border: 0; border-block-start: 1px solid var(--hairline); margin-block: 1.4em }
+    .ProseMirror img { max-width: 100%; height: auto }
+    .ProseMirror .source-inline { color: var(--accent); text-decoration: underline; text-decoration-style: dotted }
+    .ProseMirror .source-definition, .ProseMirror .missing-image { color: var(--ink); font-size: 12px; opacity: .7 }
+    .ProseMirror .missing-image { display: inline-block; border: 1px dashed var(--hairline); border-radius: 5px; padding-inline: .5em }
+    .ProseMirror .visual-math { cursor: text; color: var(--ink) }
+    .ProseMirror .block-math { margin-block: 1em; overflow-x: auto; text-align: center }
+    .ProseMirror .invalid-math { color: var(--accent); font: .92em ui-monospace, monospace }
+    .ProseMirror .callout { --callout: var(--accent); margin-block: 1em; padding: .65em .9em; border-inline-start: 3px solid var(--callout); border-radius: 5px; background: color-mix(in srgb, var(--callout) 8%, var(--paper)) }
+    .ProseMirror .callout[data-kind="tip"] { --callout: #2a9b75 }
+    .ProseMirror .callout[data-kind="warning"], .ProseMirror .callout[data-kind="caution"] { --callout: #ba6d20 }
+    .ProseMirror .callout[data-kind="important"] { --callout: #b64863 }
+    .ProseMirror .callout::before { content: attr(data-caption); display: block; margin-bottom: .3em; font-size: 12px; font-weight: 600; color: var(--callout) }
+    .ProseMirror .callout-content > :first-child { margin-top: 0 }
+    .ProseMirror .callout-content > :last-child { margin-bottom: 0 }
+    .ProseMirror .tableWrapper { overflow-x: auto; margin-block: 1em }
+    .ProseMirror table { border-collapse: collapse; width: 100%; table-layout: fixed }
+    .ProseMirror td, .ProseMirror th { position: relative; min-width: 70px; padding: 6px 9px; border: 1px solid var(--hairline); vertical-align: top }
+    .ProseMirror th { background: var(--subtle); font-weight: 600 }
+    .ProseMirror td p, .ProseMirror th p { margin: 0 }
+    .ProseMirror .selectedCell::after { position: absolute; inset: 0; content: ''; pointer-events: none; background: color-mix(in srgb, var(--accent) 23%, transparent) }
+    .ProseMirror .column-resize-handle { position: absolute; inset: 0 -2px 0 auto; width: 4px; background: var(--accent); pointer-events: none }
+  </style>
+  <script defer src="editor.js"></script>
+</head>
+<body>
+  <header id="toolbar" class="controls" aria-label="格式工具">
+    <div class="group">
+      <select aria-label="段落格式">
+        <option value="">段落</option>
+        <option value="paragraph">正文</option>
+        <option value="h1">一级标题</option>
+        <option value="h2">二级标题</option>
+        <option value="h3">三级标题</option>
+        <option value="quote">引用</option>
+      </select>
+    </div>
+    <details class="menu">
+      <summary>插入</summary>
+      <div class="dropdown">
+        <button type="button" data-command="link">链接</button>
+        <button type="button" data-command="image">图片</button>
+        <button type="button" data-command="code-block">代码块</button>
+        <button type="button" data-command="inline-math">行内公式</button>
+        <button type="button" data-command="block-math">独立公式</button>
+        <button type="button" data-command="callout">提示框</button>
+      </div>
+    </details>
+    <div class="group">
+      <button type="button" data-command="bold" aria-label="粗体" aria-pressed="false"><strong>B</strong></button>
+      <button type="button" data-command="italic" aria-label="斜体" aria-pressed="false"><em>I</em></button>
+      <button type="button" data-command="code" aria-label="行内代码" aria-pressed="false">&lt;/&gt;</button>
+    </div>
+    <div class="group">
+      <button type="button" data-command="bullet">列表</button>
+      <button type="button" data-command="ordered">编号</button>
+      <button type="button" data-command="task">待办</button>
+      <details class="menu">
+        <summary>表格</summary>
+        <div class="dropdown">
+          <button type="button" data-command="table">插入表格</button>
+          <button type="button" data-command="row" data-in-table>在下方插入行</button>
+          <button type="button" data-command="column" data-in-table>在右侧插入列</button>
+          <button type="button" data-command="remove-row" data-in-table>删除行</button>
+          <button type="button" data-command="remove-column" data-in-table>删除列</button>
+          <button type="button" data-command="left" data-in-table>左对齐</button>
+          <button type="button" data-command="center" data-in-table>居中</button>
+          <button type="button" data-command="right" data-in-table>右对齐</button>
+        </div>
+      </details>
+    </div>
+    <div class="group">
+      <button type="button" data-command="undo">撤销</button>
+      <button type="button" data-command="redo">重做</button>
+    </div>
+    <button type="button" id="find-toggle" title="⌘F">查找</button>
+    <div id="find-panel" aria-label="查找与替换" hidden>
+      <input id="find-query" type="search" placeholder="查找" aria-label="查找文字">
+      <span id="find-count" role="status"></span>
+      <button type="button" data-find="previous" aria-label="上一个匹配">↑</button>
+      <button type="button" data-find="next" aria-label="下一个匹配">↓</button>
+      <button type="button" data-find="show-replace" data-command-state>替换…</button>
+      <span class="replace-controls">
+        <input id="find-replacement" placeholder="替换为" aria-label="替换为">
+        <button type="button" data-find="replace" data-command-state>替换</button>
+        <button type="button" data-find="all" data-command-state>全部替换</button>
+      </span>
+      <button type="button" data-find="close" aria-label="关闭查找">×</button>
+    </div>
+    <nav id="outline" aria-label="文件大纲" hidden></nav>
+  </header>
+  <main class="paper">
+    <details id="metadata" hidden><summary>文档属性</summary><pre></pre></details>
+    <div id="document"></div>
+  </main>
+  <dialog id="object-dialog" aria-labelledby="object-title">
+    <form method="dialog">
+      <h2 id="object-title"></h2>
+      <div class="object-fields"></div>
+      <div class="object-actions"></div>
+      <div class="dialog-footer">
+        <button value="cancel" formnovalidate>取消</button>
+        <button value="apply">应用</button>
+      </div>
+    </form>
+  </dialog>
+  <input id="image-picker" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/tiff,image/heic" hidden>
+  <div id="quick-insert" aria-label="快速插入" hidden></div>
+  <div id="visual-status" role="status" hidden></div>
+</body>
+</html>

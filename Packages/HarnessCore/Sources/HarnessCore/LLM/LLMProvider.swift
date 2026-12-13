@@ -61,7 +61,7 @@ public enum LLMProviderError: Error, LocalizedError, Sendable {
         case .invalidEndpoint(let url):
             return "无效的模型服务地址：\(url)"
         case .connectionFailed(let detail):
-            return "无法连接到模型服务（请确认 Ollama 已启动）：\(detail)"
+            return "无法连接到模型服务：\(detail)"
         case .httpError(let code, let body):
             return "模型服务返回 HTTP \(code)：\(body)"
         case .decodingFailed(let detail):
