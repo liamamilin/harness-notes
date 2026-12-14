@@ -395,6 +395,8 @@ extension AppState {
 
     /// TextField Binding setter 入口：同一次更新写入查询、抬升代次并清空旧结果；仅检索进异步任务。
     func applyCommandPaletteQuery(_ query: String) {
+        // 回车提交可能会再次写入相同文本。保留当前结果，供回车动作打开。
+        guard query != commandPaletteQuery else { return }
         commandPaletteSearchTask?.cancel()
         commandPaletteQuery = query
         commandPaletteQueryGeneration &+= 1
