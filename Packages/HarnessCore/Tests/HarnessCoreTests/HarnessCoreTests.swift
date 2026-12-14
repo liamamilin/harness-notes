@@ -245,6 +245,57 @@ func approvalCanBeRecoveredAfterProposalWriteFailure() async throws {
     #expect(try await reopened.readContent(of: anchor) == "旧正文")
 }
 
+@Test("审批在写正文前因快照失败，外部编辑后仍可重试")
+func approvalCanBeRetriedAfterSnapshotWriteFailure() async throws {
+    let layout = try makeTempVaultLayout()
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: layout.rootURL) }
+    let store = try AnchorStore(layout: layout)
+    let anchor = try await store.createAnchor(title: "待审阅", markdown: "旧正文")
+    let hunk = DiffHunk(proposedText: "新增段落", rationale: "测试")
+    let proposal = ChangeProposal(targetAnchorID: anchor.id, sourceRawEntryIDs: [], rationale: "测试", diffPatch: "", hunks: [hunk])
+    try await store.submitProposal(proposal)
+
+    let snapshot = layout.anchorsHistoryDirectoryURL.appendingPathComponent("\(anchor.id.uuidString).json")
+    try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
+    await #expect(throws: CocoaError.self) {
+        try await store.acceptHunk(proposalID: proposal.id, hunkID: hunk.id)
+    }
+    let journal = layout.anchorsHistoryDirectoryURL.appendingPathComponent(".approval-\(proposal.id.uuidString).json")
+    #expect(!fm.fileExists(atPath: journal.path))
+    #expect(try await store.readContent(of: anchor) == "旧正文")
+
+    try fm.removeItem(at: snapshot)
+    try ExternalMarkdownFile.write("外部编辑的正文", to: URL(fileURLWithPath: anchor.filePath))
+    let reopened = try AnchorStore(layout: layout)
+    let (_, accepted) = try await reopened.acceptHunk(proposalID: proposal.id, hunkID: hunk.id)
+    #expect(accepted.status == .accepted)
+    #expect(try await reopened.readContent(of: anchor) == "外部编辑的正文\n\n新增段落\n")
+}
+
+@Test("已删除的书签分组不会让收藏或子分组写入顶层")
+func missingBookmarkFolderRejectsWrites() async throws {
+    let layout = try makeTempVaultLayout()
+    defer { try? FileManager.default.removeItem(at: layout.rootURL) }
+    let store = try BookmarkStore(layout: layout)
+    let (folder, _) = try await store.createFolder(name: "保留分组")
+    let (deleted, _) = try await store.createFolder(name: "待删除分组")
+    let target = BookmarkEntry.Target.anchor(UUID())
+    try await store.upsertEntry(title: "原书签", target: target, folderID: folder.id)
+    try await store.deleteFolder(id: deleted.id)
+
+    await #expect(throws: BookmarkStoreError.folderNotFound) {
+        try await store.upsertEntry(title: "错误移动", target: target, folderID: deleted.id)
+    }
+    await #expect(throws: BookmarkStoreError.folderNotFound) {
+        try await store.createFolder(name: "错误创建", parentID: deleted.id)
+    }
+    let snapshot = try await store.load()
+    #expect(snapshot.folders.map(\.id) == [folder.id])
+    #expect(snapshot.entries.map(\.title) == ["原书签"])
+    #expect(snapshot.entries.first?.folderID == folder.id)
+}
+
 @Test("MCP 和应用分别提交建议时，保留双方所有待审条目")
 func separateAnchorStoresPreserveConcurrentSubmissions() async throws {
     let layout = try makeTempVaultLayout()

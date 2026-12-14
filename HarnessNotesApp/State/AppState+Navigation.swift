@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import HarnessCore
 import Observation
+import SwiftUI
 
 extension AppState {
     // MARK: - 浏览器标签页导航
@@ -352,6 +353,17 @@ extension AppState {
 
     // MARK: - 悬浮命令栏 (⌘K)
 
+    var commandPaletteCurrentEpoch: CommandPaletteQueryEpoch {
+        CommandPaletteQueryEpoch(generation: commandPaletteQueryGeneration, query: commandPaletteQuery)
+    }
+
+    var commandPaletteRawHitsSelectable: Bool {
+        CommandPaletteAsyncGate.canActivate(
+            entryEpoch: commandPaletteHitsEpoch,
+            currentEpoch: commandPaletteCurrentEpoch
+        )
+    }
+
     func toggleCommandPalette() {
         if showCommandPalette {
             showCommandPalette = false
@@ -362,7 +374,11 @@ extension AppState {
         commandPaletteOriginTab = activeTabID
         window?.makeFirstResponder(nil)
         commandPaletteQuery = ""
+        commandPaletteQueryGeneration &+= 1
         commandPaletteHits = []
+        commandPaletteHitsEpoch = nil
+        commandPaletteAnchorHits = []
+        commandPaletteIsSearching = false
         showCommandPalette = true
     }
 
@@ -377,30 +393,90 @@ extension AppState {
         window.makeFirstResponder(previous)
     }
 
-    func updateCommandPaletteQuery(_ query: String) async {
-        commandPaletteQuery = query
+    /// TextField Binding setter 入口：同一次更新写入查询、抬升代次并清空旧结果；仅检索进异步任务。
+    func applyCommandPaletteQuery(_ query: String) {
         commandPaletteSearchTask?.cancel()
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let ingestion else {
-            commandPaletteHits = []
-            return
-        }
-        let embedder = routerConfig.makeEmbeddingProvider()
-        let embeddingModelKey = routerConfig.activeEmbeddingModelKey
+        commandPaletteQuery = query
+        commandPaletteQueryGeneration &+= 1
+        commandPaletteHits = []
+        commandPaletteHitsEpoch = nil
+        commandPaletteAnchorHits = []
+        commandPaletteIsSearching = false
+
+        let epoch = commandPaletteCurrentEpoch
+        let trimmed = epoch.query
+        guard !trimmed.isEmpty else { return }
+
+        commandPaletteAnchorHits = CommandPaletteAnchorSearch.match(
+            anchors: anchors,
+            contents: anchorContents,
+            query: trimmed,
+            queryEpoch: epoch
+        )
+
+        guard let ingestion else { return }
+
+        // 普通 ⌘K 只走本机关键词；异步检索不得再抬升代次
+        commandPaletteIsSearching = true
+        let generation = epoch.generation
         commandPaletteSearchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self else { return }
             let hits = (try? await ingestion.hybridSearch(
                 query: trimmed,
-                embeddingProvider: embedder,
-                embeddingModelKey: embeddingModelKey,
+                embeddingProvider: nil,
+                embeddingModelKey: nil,
                 limit: 8
             )) ?? []
             guard !Task.isCancelled else { return }
-            let currentTrimmed = self.commandPaletteQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if currentTrimmed == trimmed {
-                self.commandPaletteHits = hits
+            let produced = CommandPaletteQueryEpoch(generation: generation, query: trimmed)
+            let current = self.commandPaletteCurrentEpoch
+            if CommandPaletteAsyncGate.commitAsyncHitsIfCurrent(producedFor: produced, current: current) {
+                self.commandPaletteHits = CommandPaletteRawHit.wrap(hits, queryEpoch: produced)
+                self.commandPaletteHitsEpoch = produced
+                self.commandPaletteIsSearching = false
             }
         }
+    }
+
+    /// 兼容旧异步入口：转发到同步 Binding 入口。
+    func updateCommandPaletteQuery(_ query: String) async {
+        applyCommandPaletteQuery(query)
+    }
+
+    var commandPaletteQueryBinding: Binding<String> {
+        Binding(
+            get: { self.commandPaletteQuery },
+            set: { self.applyCommandPaletteQuery($0) }
+        )
+    }
+
+    @discardableResult
+    func activateCommandPaletteAnchor(hit: CommandPaletteAnchorHit) -> Bool {
+        let current = commandPaletteCurrentEpoch
+        guard CommandPaletteAsyncGate.canActivate(entryEpoch: hit.queryEpoch, currentEpoch: current) else {
+            return false
+        }
+        guard let doc = anchors.first(where: { $0.id == hit.documentID }) else { return false }
+        showCommandPalette = false
+        openAnchorTab(doc)
+        return true
+    }
+
+    /// 应用实际的随记激活入口：核对该条目自身的代次与 ID 是否仍属于当前结果。
+    @discardableResult
+    func activateCommandPaletteRawHit(_ hit: CommandPaletteRawHit) -> Bool {
+        let current = commandPaletteCurrentEpoch
+        let currentIDs = Set(commandPaletteHits.map(\.entryID))
+        guard CommandPaletteRawHit.canActivate(
+            entry: hit,
+            currentEpoch: current,
+            currentEntryIDs: currentIDs
+        ) else {
+            return false
+        }
+        showCommandPalette = false
+        openRawArchiveTab(focusingEntryID: hit.entryID, entry: hit.entry)
+        return true
     }
 }

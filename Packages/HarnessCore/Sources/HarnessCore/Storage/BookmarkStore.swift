@@ -72,6 +72,12 @@ public struct BookmarksSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public enum BookmarkStoreError: LocalizedError, Equatable, Sendable {
+    case folderNotFound
+
+    public var errorDescription: String? { "所选书签分组已不存在。" }
+}
+
 /// 本地书签持久化管理（存储于 policy/bookmarks.json，重建 compiled/ 缓存时绝不丢失用户书签）
 public actor BookmarkStore {
     private let layout: VaultLayout
@@ -184,10 +190,12 @@ public actor BookmarkStore {
     public func createFolder(name: String, parentID: UUID? = nil) throws -> (BookmarkFolder, BookmarksSnapshot) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var snapshot = try load()
-        let validParentID = parentID.flatMap { pid in snapshot.folders.contains { $0.id == pid } ? pid : nil }
+        if let parentID, !snapshot.folders.contains(where: { $0.id == parentID }) {
+            throw BookmarkStoreError.folderNotFound
+        }
         let folder = BookmarkFolder(
             name: trimmed.isEmpty ? "新分组" : trimmed,
-            parentID: validParentID
+            parentID: parentID
         )
         snapshot.folders.append(folder)
         try save(snapshot)
@@ -317,18 +325,20 @@ public actor BookmarkStore {
     public func upsertEntry(title: String, target: BookmarkEntry.Target, folderID: UUID?) throws -> BookmarksSnapshot {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         var snapshot = try load()
-        let validFolderID = folderID.flatMap { fid in snapshot.folders.contains { $0.id == fid } ? fid : nil }
+        if let folderID, !snapshot.folders.contains(where: { $0.id == folderID }) {
+            throw BookmarkStoreError.folderNotFound
+        }
 
         if let idx = snapshot.entries.firstIndex(where: { $0.target == target }) {
             if !trimmed.isEmpty {
                 snapshot.entries[idx].title = trimmed
             }
-            snapshot.entries[idx].folderID = validFolderID
+            snapshot.entries[idx].folderID = folderID
         } else {
             let entry = BookmarkEntry(
                 title: trimmed.isEmpty ? "未命名书签" : trimmed,
                 target: target,
-                folderID: validFolderID
+                folderID: folderID
             )
             snapshot.entries.append(entry)
         }

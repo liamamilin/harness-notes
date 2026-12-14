@@ -2,10 +2,40 @@ import Accelerate
 import Foundation
 import GRDB
 
+/// 在 `databaseWillCommit` 暂停，使 COMMIT 完成前仍持有外层授权锁（供反向时序回归）。
+private final class VectorPreCommitHoldObserver: TransactionObserver {
+    let gate: VectorWriteGate
+
+    init(gate: VectorWriteGate) {
+        self.gate = gate
+    }
+
+    func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
+        switch eventKind.tableName {
+        case "entry_vectors", "entry_embeddings_meta": return true
+        default: return false
+        }
+    }
+
+    func databaseDidChange(with event: DatabaseEvent) {}
+
+    func databaseWillCommit() throws {
+        gate.waitWhilePaused()
+    }
+
+    func databaseDidCommit(_ db: Database) {}
+
+    func databaseDidRollback(_ db: Database) {}
+}
+
 /// GRDB + FTS5 + 本地单文件向量索引（Accelerate vDSP SIMD 余弦近邻 + RRF 混合融合）
 /// 注意：index.sqlite 是可随时基于 `raw/` 重建的衍生索引，不是唯一真相源。
 public actor DatabaseManager {
     private let dbQueue: DatabaseQueue
+    /// 测试钩子：进入写队列后、取得授权锁前暂停（模拟排队期间先撤销）。
+    nonisolated(unsafe) public var vectorWriteGate: VectorWriteGate?
+    /// 测试钩子：显式事务 COMMIT 前暂停（此时仍持有授权锁，撤销需等待）。
+    nonisolated(unsafe) public var vectorCommitGate: VectorWriteGate?
 
     public init(databaseURL: URL) throws {
         var config = Configuration()
@@ -152,28 +182,62 @@ public actor DatabaseManager {
 
     // MARK: - Vector Storage (Single-File SQLite + Accelerate vDSP)
 
-    public func upsertVector(entryID: UUID, model: String, vector: [Float]) throws {
-        guard !vector.isEmpty else { return }
+    /// 写入两张向量表。先 `writeWithoutTransaction` 进入写队列（锁外等待），再在
+    /// `commitPermit.perform` 内开显式事务：两表 SQL 与 COMMIT 均在授权锁释放前完成。
+    /// 无提交许可的本机写入使用同一事务形态。返回是否实际落库。
+    @discardableResult
+    public func upsertVector(
+        entryID: UUID,
+        model: String,
+        vector: [Float],
+        commitPermit: EmbeddingCommitPermit? = nil
+    ) throws -> Bool {
+        guard !vector.isEmpty else { return false }
         let norm = Self.l2Norm(vector)
-        guard norm > 0 else { return }
+        guard norm > 0 else { return false }
         let blob = Self.packFloats(vector)
         let now = Date().timeIntervalSince1970
+        let queueGate = vectorWriteGate
+        let commitGate = vectorCommitGate
+        let entryKey = entryID.uuidString
+        let dimensions = vector.count
 
-        try dbQueue.write { db in
-            try db.execute(
-                sql: """
-                INSERT OR REPLACE INTO entry_vectors (entry_id, model, dimensions, vector_blob, l2_norm, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                arguments: [entryID.uuidString, model, vector.count, blob, norm, now]
-            )
-            try db.execute(
-                sql: """
-                INSERT OR REPLACE INTO entry_embeddings_meta (entry_id, model, dimensions, updated_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                arguments: [entryID.uuidString, model, vector.count, now]
-            )
+        return try dbQueue.writeWithoutTransaction { db in
+            // 已进入写队列；队列等待在授权锁外。
+            queueGate?.waitWhilePaused()
+
+            // COMMIT 前可暂停；暂停时仍处于 perform 持锁区间。
+            let preCommitObserver = commitGate.map { VectorPreCommitHoldObserver(gate: $0) }
+            if let preCommitObserver {
+                db.add(transactionObserver: preCommitObserver, extent: .nextTransaction)
+            }
+
+            let runExplicitTransaction: () throws -> Void = {
+                try db.inTransaction {
+                    try db.execute(
+                        sql: """
+                        INSERT OR REPLACE INTO entry_vectors (entry_id, model, dimensions, vector_blob, l2_norm, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        arguments: [entryKey, model, dimensions, blob, norm, now]
+                    )
+                    try db.execute(
+                        sql: """
+                        INSERT OR REPLACE INTO entry_embeddings_meta (entry_id, model, dimensions, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        arguments: [entryKey, model, dimensions, now]
+                    )
+                    return .commit
+                }
+            }
+
+            if let commitPermit {
+                // 授权锁覆盖：核对 + 两表 SQL + COMMIT
+                return try commitPermit.perform(runExplicitTransaction)
+            }
+            try runExplicitTransaction()
+            return true
         }
     }
 
@@ -208,6 +272,16 @@ public actor DatabaseManager {
             try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM entry_vectors WHERE model = ?",
+                arguments: [model]
+            ) ?? 0
+        }
+    }
+
+    public func countEmbeddingMetaEntries(forModel model: String) throws -> Int {
+        try dbQueue.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM entry_embeddings_meta WHERE model = ?",
                 arguments: [model]
             ) ?? 0
         }

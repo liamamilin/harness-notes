@@ -193,7 +193,16 @@ extension AppState {
             await syncBookmarksFromStore()
             loadChatSessions()
             await refreshEmbeddingStats()
-            Task { await backfillEmbeddingsSilently() }
+            syncEmbeddingSendAuthority()
+            // 远程后端须明确授权历史补建；本机后端可静默补齐。
+            if CloudEmbeddingSendGate.allows(
+                .historyBackfill,
+                consent: cloudEmbeddingConsent,
+                config: routerConfig,
+                vaultPath: vaultPath
+            ) {
+                Task { await backfillEmbeddingsSilently() }
+            }
             startPeriodicGardeningLoop()
             startFileWatcher(layout: layout)
             self.lastErrorMessage = nil
@@ -211,18 +220,40 @@ extension AppState {
 
     func refreshEmbeddingStats() async {
         guard let ingestion else { return }
-        embeddedEntryCount = (try? await ingestion.embeddedCount(forModelKey: routerConfig.activeEmbeddingModelKey)) ?? 0
+        let layout = vaultLayout
+        let model = routerConfig.activeEmbeddingModelKey
+        let count = (try? await ingestion.embeddedCount(forModelKey: model)) ?? 0
+        guard vaultLayout == layout, self.ingestion === ingestion, routerConfig.activeEmbeddingModelKey == model else { return }
+        embeddedEntryCount = count
     }
 
     func backfillEmbeddingsSilently(showCompletionToast: Bool = false) async {
         guard let ingestion, !isBackfillingEmbeddings else { return }
+        guard let prepared = await prepareEmbeddingSend(for: .historyBackfill) else {
+            if showCompletionToast {
+                if needsCloudEmbeddingConsent {
+                    showToast("尚未授权远程向量发送；请先在「语义搜索」中确认授权")
+                } else if CloudEmbeddingSendGate.requiresExplicitConsent(config: routerConfig),
+                          cloudEmbeddingConsent?.allowHistoryBackfill != true {
+                    showToast("当前授权不含历史随记补建；可重新授权并勾选历史补建")
+                }
+            }
+            return
+        }
         isBackfillingEmbeddings = true
         defer { isBackfillingEmbeddings = false }
 
-        let embedder = routerConfig.makeEmbeddingProvider()
-        let key = routerConfig.activeEmbeddingModelKey
+        let key = prepared.modelKey
+        let authority = embeddingSendAuthority
+        let binding = prepared.binding
+        let permit = EmbeddingCommitPermit(authority: authority, binding: binding)
         do {
-            let added = try await ingestion.backfillMissingEmbeddings(provider: embedder, modelKey: key)
+            let added = try await ingestion.backfillMissingEmbeddings(
+                provider: prepared.provider,
+                modelKey: key,
+                shouldSendNext: { authority.allows(binding) },
+                commitPermit: permit
+            )
             embeddedEntryCount = (try? await ingestion.embeddedCount(forModelKey: key)) ?? embeddedEntryCount
             if showCompletionToast {
                 showToast(added > 0 ? "已完成 \(added) 条原始流的语义向量化（共 \(embeddedEntryCount)/\(entries.count)）" : "所有原始流均已完成语义向量化")
@@ -236,6 +267,12 @@ extension AppState {
 
     func rebuildAllEmbeddings() async {
         guard let ingestion else { return }
+        guard await prepareEmbeddingSend(for: .historyBackfill) != nil else {
+            if needsCloudEmbeddingConsent {
+                showToast("尚未授权远程向量发送；请先在「语义搜索」中确认授权")
+            }
+            return
+        }
         do {
             try await ingestion.clearAllVectors()
             embeddedEntryCount = 0
@@ -326,6 +363,20 @@ extension AppState {
         gardeningJob = nil
         gardeningStage = nil
         draftsByTabID = [:]
+        commandPaletteQuery = ""
+        commandPaletteQueryGeneration &+= 1
+        commandPaletteHits = []
+        commandPaletteHitsEpoch = nil
+        commandPaletteAnchorHits = []
+        commandPaletteIsSearching = false
+        commandPaletteSearchTask?.cancel()
+        searchQuery = ""
+        searchHits = []
+        isSearching = false
+        // 换 Vault：与撤销同一失效入口，同步抬高代次后再发布新路径。
+        let seq = nextEmbeddingAuthorityPublishSeq()
+        _ = embeddingSendAuthority.invalidate(seq: seq)
+        syncEmbeddingSendAuthority()
         let home = BrowserTab(kind: .write, title: "写作")
         tabs = [home]
         activeTabID = home.id
@@ -578,36 +629,64 @@ extension AppState {
 
     func performMarkdownImport(urls: [URL], mode: MarkdownImportMode) async {
         guard let ingestion, let anchorStore, let bookmarkStore else { return }
+        let layout = vaultLayout
+        func isCurrentVault() -> Bool {
+            vaultLayout == layout && self.ingestion === ingestion
+                && self.anchorStore === anchorStore && self.bookmarkStore === bookmarkStore
+        }
         lastInternalWriteAt = Date()
         do {
-            let embedder = routerConfig.makeEmbeddingProvider()
+            let prepared = await resolvedPreparedEmbedding(for: .newEntryIndexing, ingestion: ingestion)
+            guard isCurrentVault() else { return }
             let report = try await MarkdownTransfer.importURLs(
                 urls,
                 mode: mode,
                 ingestion: ingestion,
                 anchorStore: anchorStore,
                 bookmarkStore: bookmarkStore,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey
+                assetStore: assetStore,
+                embeddingProvider: prepared?.provider,
+                embeddingModelKey: prepared?.modelKey,
+                commitPermit: prepared.map { embeddingCommitPermit(for: $0) }
             )
-            entries = try await ingestion.recentEntries(limit: 200)
-            anchors = try await anchorStore.listAnchors()
-            for doc in anchors where anchorContents[doc.id] == nil {
-                anchorContents[doc.id] = (try? await anchorStore.readContent(of: doc)) ?? ""
+            guard isCurrentVault() else { return }
+            let latestEntries = try await ingestion.recentEntries(limit: 200)
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard isCurrentVault() else { return }
+            entries = latestEntries
+            anchors = latestAnchors
+            for doc in latestAnchors where anchorContents[doc.id] == nil {
+                let content = (try? await anchorStore.readContent(of: doc)) ?? ""
+                guard isCurrentVault() else { return }
+                if anchorContents[doc.id] == nil { anchorContents[doc.id] = content }
             }
             await syncBookmarksFromStore()
+            guard isCurrentVault() else { return }
             loadChatSessions()
             await refreshEmbeddingStats()
+            guard isCurrentVault() else { return }
 
             if report.importedCount == 0 {
                 showToast("未发现可导入的 .md / .txt 文件")
-            } else if let folder = report.createdFolderName {
-                showToast("已导入 \(report.importedCount) 篇笔记并归入书签分组「\(folder)」")
             } else {
-                let kindLabel = mode == .asRawEntries ? "随记" : "受保护笔记"
-                showToast("已成功导入 \(report.importedCount) 篇\(kindLabel)")
+                var message: String
+                if let folder = report.createdFolderName {
+                    message = "已导入 \(report.importedCount) 篇笔记并归入书签分组「\(folder)」"
+                } else {
+                    let kindLabel = mode == .asRawEntries ? "随记" : "受保护笔记"
+                    message = "已成功导入 \(report.importedCount) 篇\(kindLabel)"
+                }
+                if !report.unresolvedReferences.isEmpty {
+                    message += "；\(report.unresolvedReferences.count) 处引用未能迁移"
+                    let preview = report.unresolvedReferences.prefix(3).map {
+                        "\(($0.sourceFile as NSString).lastPathComponent) → \($0.reference)（\($0.reason)）"
+                    }.joined(separator: "；")
+                    lastErrorMessage = "导入时有引用未迁移：\(preview)"
+                }
+                showToast(message)
             }
         } catch {
+            guard isCurrentVault() else { return }
             lastErrorMessage = "导入 Markdown 失败：\(error.localizedDescription)"
         }
     }

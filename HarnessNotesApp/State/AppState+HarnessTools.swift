@@ -139,11 +139,11 @@ extension AppState {
             guard !query.isEmpty, let ingestion else {
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "缺少检索词", output: "")
             }
-            let embedder = routerConfig.makeEmbeddingProvider()
+            let pair = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
             let hits = (try? await ingestion.hybridSearch(
                 query: query,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                embeddingProvider: pair?.provider,
+                embeddingModelKey: pair?.modelKey,
                 limit: limit
             )) ?? []
             let matchingAnchors = anchors.filter {
@@ -259,19 +259,24 @@ extension AppState {
             )
 
         case "create_bookmark_folder":
-            let name = call.string("name") ?? ""
+            let name = call.string("name")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !name.isEmpty else {
                 return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "分组名称为空", output: "")
             }
-            let parentName = call.string("parent")
+            let parentName = call.string("parent")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let parentID: UUID?
-            if let parentName, !parentName.isEmpty {
-                parentID = bookmarkFolders.first(where: { $0.name.caseInsensitiveCompare(parentName) == .orderedSame })?.id
+            if !parentName.isEmpty {
+                guard let parent = bookmarkFolders.first(where: { $0.name.caseInsensitiveCompare(parentName) == .orderedSame }) else {
+                    return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未找到父分组「\(parentName)」", output: "")
+                }
+                parentID = parent.id
             } else {
                 parentID = nil
             }
-            _ = await createBookmarkFolder(name: name, parentID: parentID)
-            let location = parentName?.isEmpty == false ? "「\(parentName!)」下的子分组「\(name)」" : "书签分组「\(name)」"
+            guard let folder = await createBookmarkFolder(name: name, parentID: parentID) else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未能创建书签分组「\(name)」", output: "")
+            }
+            let location = parentID == nil ? "书签分组「\(folder.name)」" : "「\(parentName)」下的子分组「\(folder.name)」"
             return AgentToolExecutionResult(
                 toolName: call.name,
                 ok: true,
@@ -280,19 +285,54 @@ extension AppState {
             )
 
         case "bookmark_document":
-            let docTitle = call.string("title") ?? ""
-            let folderName = call.string("folder")
+            let docTitle = call.string("title")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let folderName = call.string("folder")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let doc: AnchorDocument?
+            if docTitle.isEmpty {
+                guard canBookmarkCurrentTab else {
+                    return AgentToolExecutionResult(
+                        toolName: call.name, ok: false, summary: "当前页无法收藏", output: "请先打开或指定一篇笔记。"
+                    )
+                }
+                doc = nil
+            } else {
+                let exactMatches = anchors.filter { $0.title.caseInsensitiveCompare(docTitle) == .orderedSame }
+                let matches = exactMatches.isEmpty
+                    ? anchors.filter { $0.title.localizedCaseInsensitiveContains(docTitle) }
+                    : exactMatches
+                guard let match = matches.first else {
+                    return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未找到笔记「\(docTitle)」", output: "")
+                }
+                guard matches.count == 1 else {
+                    return AgentToolExecutionResult(
+                        toolName: call.name, ok: false, summary: "有多篇笔记匹配「\(docTitle)」", output: "请指定完整标题，或打开目标笔记后收藏当前页。"
+                    )
+                }
+                doc = match
+            }
+            guard let bookmarkStore else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "书签暂不可用", output: "")
+            }
+            let tabID = activeTabID
             let folderID: UUID?
-            if let folderName, !folderName.isEmpty {
-                folderID = await ensureBookmarkFolderID(named: folderName)
+            if !folderName.isEmpty {
+                guard let resolvedID = await ensureBookmarkFolderID(named: folderName),
+                      self.bookmarkStore === bookmarkStore else {
+                    return AgentToolExecutionResult(
+                        toolName: call.name, ok: false, summary: "无法使用书签分组「\(folderName)」", output: ""
+                    )
+                }
+                folderID = resolvedID
             } else {
                 folderID = nil
             }
-            let folderLabel = folderName?.isEmpty == false ? folderName! : "书签栏顶层"
+            let folderLabel = folderID.map { folderPathLabel(for: $0) } ?? "书签栏顶层"
 
-            if !docTitle.isEmpty,
-               let doc = anchors.first(where: { $0.title.localizedCaseInsensitiveContains(docTitle) }) {
-                await upsertBookmark(title: doc.title, target: .anchor(doc.id), folderID: folderID)
+            if let doc {
+                guard anchors.contains(where: { $0.id == doc.id }),
+                      await upsertBookmark(title: doc.title, target: .anchor(doc.id), folderID: folderID) else {
+                    return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未能收藏笔记「\(doc.title)」", output: "")
+                }
                 showToast("已收藏「\(doc.title)」到「\(folderLabel)」")
                 return AgentToolExecutionResult(
                     toolName: call.name,
@@ -301,20 +341,15 @@ extension AppState {
                     output: "书签已保存。"
                 )
             }
-            if canBookmarkCurrentTab {
-                await bookmarkCurrentPage(title: suggestedBookmarkTitleForCurrentTab, folderID: folderID)
-                return AgentToolExecutionResult(
-                    toolName: call.name,
-                    ok: true,
-                    summary: "已将当前页收藏到「\(folderLabel)」",
-                    output: "书签已保存。"
-                )
+            guard activeTabID == tabID,
+                  await bookmarkCurrentPage(title: suggestedBookmarkTitleForCurrentTab, folderID: folderID) else {
+                return AgentToolExecutionResult(toolName: call.name, ok: false, summary: "未能收藏当前页", output: "")
             }
             return AgentToolExecutionResult(
                 toolName: call.name,
-                ok: false,
-                summary: "未找到可收藏的目标文档",
-                output: "请先打开或指定一篇笔记。"
+                ok: true,
+                summary: "已将当前页收藏到「\(folderLabel)」",
+                output: "书签已保存。"
             )
 
         case "compile_ai_view":

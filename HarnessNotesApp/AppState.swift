@@ -367,7 +367,14 @@ final class AppState {
     @ObservationIgnored weak var commandPalettePreviousResponder: NSView?
     @ObservationIgnored var commandPaletteOriginTab: UUID?
     var commandPaletteQuery: String = ""
-    var commandPaletteHits: [SearchHit] = []
+    /// 随记搜索结果；每条自带查询代次，激活时按条目校验。
+    var commandPaletteHits: [CommandPaletteRawHit] = []
+    /// 当前输入的查询代次；改词时同步抬升，旧结果立即失效。
+    var commandPaletteQueryGeneration: UInt64 = 0
+    /// 当前 `commandPaletteHits` 列表所属代次（输入变化时清空并失效）。
+    var commandPaletteHitsEpoch: CommandPaletteQueryEpoch? = nil
+    var commandPaletteAnchorHits: [CommandPaletteAnchorHit] = []
+    var commandPaletteIsSearching: Bool = false
     var showBookmarkPopover: Bool = false
     var bookmarkFolders: [BookmarkFolder] = []
     var bookmarkEntries: [BookmarkEntry] = []
@@ -513,6 +520,26 @@ final class AppState {
     var entries: [RawEntry] = []
     var embeddedEntryCount: Int = 0
     var isBackfillingEmbeddings: Bool = false
+    /// 云端 / 远程向量发送授权；换 Vault 或换发送目的地后自动失效，需重新确认。
+    var cloudEmbeddingConsent: CloudEmbeddingConsent? = {
+        guard let data = UserDefaults.standard.data(forKey: "HarnessNotes.cloudEmbeddingConsent"),
+              let decoded = try? JSONDecoder().decode(CloudEmbeddingConsent.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }()
+    /// 授权前暂存的分轨选项。
+    var cloudEmbeddingAuthorizeQuery: Bool = false
+    var cloudEmbeddingAuthorizeNewEntries: Bool = true
+    var cloudEmbeddingAuthorizeHistory: Bool = true
+    /// 供补建 / 摄入在每次出站前热复核的授权权威。
+    @ObservationIgnored let embeddingSendAuthority = LiveEmbeddingSendAuthority()
+    /// 授权状态发布序号：较早排队的 publish 不得覆盖较新状态。
+    @ObservationIgnored var embeddingAuthorityPublishSeq: UInt64 = 0
+    /// 测试钩子：为 true 时 `syncEmbeddingSendAuthority` 只入队、不发布，模拟后台发布被暂停。
+    @ObservationIgnored var embeddingAuthorityPublishSuspended = false
+    @ObservationIgnored var embeddingAuthorityPendingPublishes:
+        [(seq: UInt64, consent: CloudEmbeddingConsent?, vaultPath: String, config: ModelRouterConfig)] = []
     var searchQuery: String = ""
     var searchHits: [SearchHit] = []
     var isSearching: Bool = false

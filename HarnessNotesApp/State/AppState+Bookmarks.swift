@@ -197,7 +197,9 @@ extension AppState {
     }
 
     /// Chrome 风格收藏当前页到书签栏或指定书签分组（若是未保存的写作草稿，自动固化为锁定锚点再收藏）
-    func bookmarkCurrentPage(title: String, folderID: UUID?) async {
+    @discardableResult
+    func bookmarkCurrentPage(title: String, folderID: UUID?) async -> Bool {
+        guard let bookmarkStore else { return false }
         let finalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? suggestedBookmarkTitleForCurrentTab
             : title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -207,36 +209,40 @@ extension AppState {
 
         switch activeTab?.kind {
         case .anchor(let id):
-            guard await upsertBookmark(title: finalTitle, target: .anchor(id), folderID: folderID) else { return }
+            guard await upsertBookmark(title: finalTitle, target: .anchor(id), folderID: folderID) else { return false }
             showToast("已收藏到「\(folderLabel)」")
+            return true
 
         case .dynamicView(let id):
-            guard await upsertBookmark(title: finalTitle, target: .dynamicView(id), folderID: folderID) else { return }
+            guard await upsertBookmark(title: finalTitle, target: .dynamicView(id), folderID: folderID) else { return false }
             showToast("已收藏动态视图到「\(folderLabel)」")
+            return true
 
         case .write:
             let draft = draftText(forTab: tabID)
             let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty, let anchorStore else { return }
+            guard !content.isEmpty, let anchorStore else { return false }
             let markdown = content.hasPrefix("# ") ? content : "# \(finalTitle)\n\n\(content)"
             do {
                 let doc = try await anchorStore.createAnchor(title: finalTitle, markdown: markdown, isLocked: true)
                 let latestAnchors = try await anchorStore.listAnchors()
-                guard self.anchorStore === anchorStore else { return }
+                guard self.anchorStore === anchorStore, self.bookmarkStore === bookmarkStore else { return false }
                 anchors = latestAnchors
                 anchorContents[doc.id] = markdown
                 if draftText(forTab: tabID) == draft { updateDraft("", forTab: tabID) }
-                guard await upsertBookmark(title: finalTitle, target: .anchor(doc.id), folderID: folderID),
-                      self.anchorStore === anchorStore else { return }
+                let savedBookmark = await upsertBookmark(title: finalTitle, target: .anchor(doc.id), folderID: folderID)
+                guard self.anchorStore === anchorStore, self.bookmarkStore === bookmarkStore else { return false }
                 openAnchorTab(doc)
-                showToast("已存为受保护笔记并收藏到「\(folderLabel)」")
+                if savedBookmark { showToast("已存为受保护笔记并收藏到「\(folderLabel)」") }
+                return savedBookmark
             } catch {
-                guard self.anchorStore === anchorStore else { return }
+                guard self.anchorStore === anchorStore, self.bookmarkStore === bookmarkStore else { return false }
                 lastErrorMessage = "收藏失败：\(error.localizedDescription)"
+                return false
             }
 
         default:
-            break
+            return false
         }
     }
 

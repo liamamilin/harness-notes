@@ -14,7 +14,28 @@ struct CommandPaletteView: View {
         let title: String
         let subtitle: String
         let trailing: String?
+        let isActionable: Bool
         let action: () -> Void
+
+        init(
+            id: String,
+            section: String,
+            icon: String,
+            title: String,
+            subtitle: String,
+            trailing: String?,
+            isActionable: Bool = true,
+            action: @escaping () -> Void
+        ) {
+            self.id = id
+            self.section = section
+            self.icon = icon
+            self.title = title
+            self.subtitle = subtitle
+            self.trailing = trailing
+            self.isActionable = isActionable
+            self.action = action
+        }
     }
 
     private var trimmedQuery: String {
@@ -24,52 +45,51 @@ struct CommandPaletteView: View {
     private var entries: [PaletteEntry] {
         var list: [PaletteEntry] = []
 
-        let matchingAnchors = trimmedQuery.isEmpty
-            ? Array(appState.anchors.prefix(4))
-            : appState.anchors
-                .filter { $0.title.localizedCaseInsensitiveContains(trimmedQuery) }
-                .sorted { lhs, rhs in
-                    let lPrefix = lhs.title.lowercased().hasPrefix(trimmedQuery.lowercased())
-                    let rPrefix = rhs.title.lowercased().hasPrefix(trimmedQuery.lowercased())
-                    if lPrefix != rPrefix { return lPrefix }
-                    return lhs.updatedAt > rhs.updatedAt
-                }
+        let currentEpoch = appState.commandPaletteCurrentEpoch
+        let titleHits = appState.commandPaletteAnchorHits.filter {
+            $0.matchKind == .title
+                && CommandPaletteAsyncGate.canActivate(entryEpoch: $0.queryEpoch, currentEpoch: currentEpoch)
+        }
+        let bodyHits = appState.commandPaletteAnchorHits.filter {
+            $0.matchKind == .body
+                && CommandPaletteAsyncGate.canActivate(entryEpoch: $0.queryEpoch, currentEpoch: currentEpoch)
+        }
+        let hasAnchorHits = !titleHits.isEmpty || !bodyHits.isEmpty
+        let rawHitsSelectable = appState.commandPaletteRawHitsSelectable
+        let hasRawHits = rawHitsSelectable && !appState.commandPaletteHits.isEmpty
+        let isSearching = appState.commandPaletteIsSearching
 
-        // 有匹配的受保护笔记时置顶（盲打回车秒开笔记），无匹配时将「生成 AI 视图」置顶
-        if !trimmedQuery.isEmpty, !matchingAnchors.isEmpty {
-            for doc in matchingAnchors {
-                let pending = appState.pendingHunkCount(forAnchor: doc.id)
+        // 有匹配的受保护笔记时置顶（盲打回车秒开笔记），无匹配时不把「生成 AI 视图」抢成默认
+        if !trimmedQuery.isEmpty {
+            for hit in titleHits {
+                let pending = appState.pendingHunkCount(forAnchor: hit.documentID)
                 list.append(
                     PaletteEntry(
-                        id: "anchor-\(doc.id.uuidString)",
+                        id: "anchor-title-\(hit.documentID.uuidString)",
                         section: "受保护笔记",
                         icon: "lock.doc",
-                        title: doc.title,
-                        subtitle: pending > 0 ? "\(pending) 处修改建议待审阅" : "受保护笔记",
+                        title: hit.title,
+                        subtitle: pending > 0 ? "\(pending) 处修改建议待审阅" : "标题匹配",
                         trailing: pending > 0 ? "\(pending) 建议" : "↩"
                     ) {
-                        dismiss()
-                        appState.openAnchorTab(doc)
+                        _ = appState.activateCommandPaletteAnchor(hit: hit)
                     }
                 )
             }
-        }
-
-        if !trimmedQuery.isEmpty {
-            let q = trimmedQuery
-            list.append(
-                PaletteEntry(
-                    id: "compile-\(q)",
-                    section: "AI 视图",
-                    icon: "sparkles",
-                    title: "生成 AI 视图：「\(q)」",
-                    subtitle: "基于历史随记与你的 AI 偏好，在新标签页生成",
-                    trailing: matchingAnchors.isEmpty ? "↩" : nil
-                ) {
-                    dismiss()
-                    Task { await appState.compileIntentInNewTab(query: q) }
-                }
-            )
+            for hit in bodyHits {
+                list.append(
+                    PaletteEntry(
+                        id: "anchor-body-\(hit.documentID.uuidString)",
+                        section: "受保护笔记",
+                        icon: "doc.text.magnifyingglass",
+                        title: hit.title,
+                        subtitle: hit.snippet,
+                        trailing: "正文"
+                    ) {
+                        _ = appState.activateCommandPaletteAnchor(hit: hit)
+                    }
+                )
+            }
         }
 
         if trimmedQuery.isEmpty {
@@ -155,22 +175,70 @@ struct CommandPaletteView: View {
             )
         }
 
-        if !appState.commandPaletteHits.isEmpty {
+        // 仅当前查询归属的异步结果可选；改词后旧结果立即不可回车打开
+        if rawHitsSelectable {
             for hit in appState.commandPaletteHits.prefix(5) {
+                let snippet = hit.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                let captured = hit
                 list.append(
                     PaletteEntry(
-                        id: "raw-\(hit.id.uuidString)",
+                        id: "raw-\(hit.entryID.uuidString)",
                         section: "随记搜索结果",
                         icon: hit.matchKind == .keyword ? "text.alignleft" : "sparkles.rectangle.stack",
                         title: String(hit.entry.content.prefix(64)),
-                        subtitle: hit.entry.source.displayName,
+                        subtitle: snippet.isEmpty ? hit.entry.source.displayName : snippet,
                         trailing: hit.matchKind.badgeLabel
                     ) {
-                        dismiss()
-                        appState.openRawArchiveTab(focusingEntryID: hit.entry.id, entry: hit.entry)
+                        _ = appState.activateCommandPaletteRawHit(captured)
                     }
                 )
             }
+        }
+
+        if !trimmedQuery.isEmpty {
+            if isSearching && !hasAnchorHits && !hasRawHits {
+                list.append(
+                    PaletteEntry(
+                        id: "status-searching",
+                        section: "搜索状态",
+                        icon: "hourglass",
+                        title: "仍在查找…",
+                        subtitle: "本机关键词检索进行中，回车不会触发 AI",
+                        trailing: nil,
+                        isActionable: false,
+                        action: {}
+                    )
+                )
+            } else if !isSearching && !hasAnchorHits && !hasRawHits && matchingViews.isEmpty {
+                list.append(
+                    PaletteEntry(
+                        id: "status-empty",
+                        section: "搜索状态",
+                        icon: "magnifyingglass",
+                        title: "没有命中",
+                        subtitle: "可改关键词，或明确选择下方「生成 AI 视图」",
+                        trailing: nil,
+                        isActionable: false,
+                        action: {}
+                    )
+                )
+            }
+
+            let q = trimmedQuery
+            let preferAI = !hasAnchorHits && !isSearching
+            list.append(
+                PaletteEntry(
+                    id: "compile-\(q)",
+                    section: "AI 视图",
+                    icon: "sparkles",
+                    title: "生成 AI 视图：「\(q)」",
+                    subtitle: "基于历史随记与你的 AI 偏好，在新标签页生成",
+                    trailing: preferAI ? "可选" : nil
+                ) {
+                    dismiss()
+                    Task { await appState.compileIntentInNewTab(query: q) }
+                }
+            )
         }
 
         if trimmedQuery.isEmpty {
@@ -241,25 +309,24 @@ struct CommandPaletteView: View {
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
 
-                    TextField("搜索笔记与随记，或直接输入问题生成 AI 视图…", text: $appState.commandPaletteQuery)
+                    TextField("搜索笔记与随记，或直接输入问题生成 AI 视图…", text: appState.commandPaletteQueryBinding)
                         .textFieldStyle(.plain)
                         .font(.system(size: 15))
                         .focused($queryFocused)
-                        .onChange(of: appState.commandPaletteQuery) { _, newValue in
+                        .onChange(of: appState.commandPaletteQuery) { _, _ in
                             selectedIndex = 0
-                            Task { await appState.updateCommandPaletteQuery(newValue) }
                         }
                         .onSubmit {
-                            if !items.isEmpty {
-                                items[clampedIndex].action()
-                            }
+                            guard !items.isEmpty else { return }
+                            let item = items[clampedIndex]
+                            guard item.isActionable else { return }
+                            item.action()
                         }
 
                     if !trimmedQuery.isEmpty {
                         Button {
-                            appState.commandPaletteQuery = ""
                             selectedIndex = 0
-                            Task { await appState.updateCommandPaletteQuery("") }
+                            appState.applyCommandPaletteQuery("")
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.tertiary)
@@ -293,7 +360,10 @@ struct CommandPaletteView: View {
                                 }
 
                                 let isSelected = idx == clampedIndex
-                                Button(action: item.action) {
+                                Button(action: {
+                                    guard item.isActionable else { return }
+                                    item.action()
+                                }) {
                                     HStack(spacing: 10) {
                                         Image(systemName: item.icon)
                                             .font(.system(size: 12.5))
@@ -329,6 +399,7 @@ struct CommandPaletteView: View {
                                         isSelected ? Color.primary.opacity(0.11) : Color.clear,
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     )
+                                    .opacity(item.isActionable ? 1 : 0.72)
                                 }
                                 .buttonStyle(.plain)
                                 .id(item.id)

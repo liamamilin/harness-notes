@@ -193,7 +193,7 @@ extension AppState {
         viewCompilationErrors[view.id] = nil
         let previousSources = viewRecalledEntries[view.id]
         let provider = routerConfig.makeLLMProvider(for: routerConfig.reasoningRoute)
-        let embedder = routerConfig.makeEmbeddingProvider()
+        let pair = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
 
         do {
             let compiled = try await viewCompiler.compileView(
@@ -202,8 +202,8 @@ extension AppState {
                 layoutHint: hint,
                 provider: provider,
                 model: routerConfig.reasoningRoute.model,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey
+                embeddingProvider: pair?.provider,
+                embeddingModelKey: pair?.modelKey
             ) { [weak self] update in
                 await MainActor.run {
                     guard let self, self.viewCompiler === viewCompiler,
@@ -231,6 +231,7 @@ extension AppState {
 
     func pinActiveViewAsAnchor() async {
         guard let view = activeDynamicView, let anchorStore else { return }
+        let layout = vaultLayout
         do {
             let doc = try await anchorStore.createAnchor(
                 title: view.query,
@@ -238,11 +239,14 @@ extension AppState {
                 isLocked: true,
                 referenceRawEntryIDs: view.citedRawIDs
             )
-            anchors = try await anchorStore.listAnchors()
+            let latestAnchors = try await anchorStore.listAnchors()
+            guard vaultLayout == layout, self.anchorStore === anchorStore else { return }
+            anchors = latestAnchors
             anchorContents[doc.id] = view.generatedMarkdown
             openAnchorTab(doc)
             showToast("已存为受保护笔记（按 ⌘D 可收藏到书签分组）")
         } catch {
+            guard vaultLayout == layout, self.anchorStore === anchorStore else { return }
             lastErrorMessage = "保存笔记失败：\(error.localizedDescription)"
         }
     }
@@ -462,10 +466,11 @@ extension AppState {
         do {
             let recalled: [RawEntry]
             if allowTools, let ingestion {
+                let pair = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
                 let hits = (try? await ingestion.hybridSearch(
                     query: prompt,
-                    embeddingProvider: routerConfig.makeEmbeddingProvider(),
-                    embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                    embeddingProvider: pair?.provider,
+                    embeddingModelKey: pair?.modelKey,
                     limit: 6
                 )) ?? []
                 recalled = hits.isEmpty ? Array(entries.prefix(5)) : hits.map(\.entry)

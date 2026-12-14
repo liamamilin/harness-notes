@@ -96,11 +96,11 @@ extension AppState {
 
         // 1. 本地混合检索历史随记（零 Token、零网络）
         if let ingestion {
-            let embedder = routerConfig.makeEmbeddingProvider()
+            let pair = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
             let hits = (try? await ingestion.hybridSearch(
                 query: querySeed,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                embeddingProvider: pair?.provider,
+                embeddingModelKey: pair?.modelKey,
                 limit: 3
             )) ?? []
             for hit in hits {
@@ -201,25 +201,28 @@ extension AppState {
         let rawTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var backlinks: [AnchorBacklinkItem] = []
-        if !rawTitle.isEmpty {
-            for doc in anchors where doc.id != anchorID {
-                let body = anchorContents[doc.id] ?? ""
-                guard let matchedLine = WikiLinkParser.firstMatchingLine(in: body, targetingTitle: rawTitle) else { continue }
-                backlinks.append(AnchorBacklinkItem(anchor: doc, excerpt: String(matchedLine.prefix(100))))
-            }
-            backlinks.sort { $0.anchor.updatedAt > $1.anchor.updatedAt }
+        for doc in anchors where doc.id != anchorID {
+            let body = anchorContents[doc.id] ?? ""
+            guard let matchedLine = WikiLinkParser.firstMatchingLine(
+                in: body,
+                targetingAnchorID: anchorID,
+                targetingTitle: rawTitle.isEmpty ? nil : rawTitle
+            ) else { continue }
+            backlinks.append(AnchorBacklinkItem(anchor: doc, excerpt: String(matchedLine.prefix(100))))
         }
+        backlinks.sort { $0.anchor.updatedAt > $1.anchor.updatedAt }
 
         var mentioningEntries: [RawEntry] = []
-        if !rawTitle.isEmpty {
-            for entry in entries {
-                if entry.id == target.sourceRawEntryID { continue }
-                let explicitLink = WikiLinkParser.extractTargetTitles(in: entry.content)
-                    .contains { $0.caseInsensitiveCompare(rawTitle) == .orderedSame }
-                if explicitLink {
-                    mentioningEntries.append(entry)
-                    if mentioningEntries.count >= 8 { break }
-                }
+        for entry in entries {
+            if entry.id == target.sourceRawEntryID { continue }
+            let explicitLink = WikiLinkParser.lineTargets(
+                entry.content,
+                anchorID: anchorID,
+                title: rawTitle.isEmpty ? nil : rawTitle
+            )
+            if explicitLink {
+                mentioningEntries.append(entry)
+                if mentioningEntries.count >= 8 { break }
             }
         }
 
@@ -379,11 +382,11 @@ extension AppState {
         if useMemory, let ingestion {
             let querySeed = String(prefix.suffix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !querySeed.isEmpty {
-                let embedder = routerConfig.makeEmbeddingProvider()
+                let pair = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
                 let hits = (try? await ingestion.hybridSearch(
                     query: querySeed,
-                    embeddingProvider: embedder,
-                    embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                    embeddingProvider: pair?.provider,
+                    embeddingModelKey: pair?.modelKey,
                     limit: 2
                 )) ?? []
                 recalled = hits.map(\.entry)
@@ -496,12 +499,22 @@ extension AppState {
         return result
     }
 
-    /// ⌘+点击 `[[笔记标题]]` / `[[标题|显示名]]` / `[[标题#小节]]` 时按完整标题打开对应受保护笔记或自动主题
+    /// ⌘+点击 `[[笔记标题]]` / `[[id:UUID]]` / `[[标题|显示名]]` / `[[标题#小节]]`
     func openWikiLink(title: String) {
+        if let id = WikiLinkParser.targetAnchorID(from: title),
+           let byID = anchors.first(where: { $0.id == id }) {
+            openAnchorTab(byID)
+            return
+        }
         let trimmed = WikiLinkParser.targetTitle(from: title)
         guard !trimmed.isEmpty else { return }
-        if let exact = anchors.first(where: { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            openAnchorTab(exact)
+        let titleHits = anchors.filter { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }
+        if titleHits.count == 1 {
+            openAnchorTab(titleHits[0])
+            return
+        }
+        if titleHits.count > 1 {
+            showToast("标题「\(trimmed)」存在多篇同名笔记，请改用稳定链接")
             return
         }
         if let topic = topicClusters.first(where: { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }) {
@@ -516,5 +529,194 @@ extension AppState {
         if let data = try? JSONEncoder().encode(routerConfig) {
             UserDefaults.standard.set(data, forKey: "HarnessNotes.routerConfig")
         }
+        // 服务地址 / 模型变化会使指纹失效；热同步权威，令在途补建在下一条停止。
+        syncEmbeddingSendAuthority()
+    }
+
+    // MARK: - 云端 / 远程向量发送边界
+
+    var cloudEmbeddingDestination: CloudEmbeddingDestination {
+        CloudEmbeddingSendGate.destination(for: routerConfig)
+    }
+
+    var needsCloudEmbeddingConsent: Bool {
+        CloudEmbeddingSendGate.requiresExplicitConsent(config: routerConfig)
+            && !CloudEmbeddingSendGate.isConsentValid(
+                cloudEmbeddingConsent,
+                config: routerConfig,
+                vaultPath: vaultPath
+            )
+    }
+
+    var hasValidCloudEmbeddingConsent: Bool {
+        CloudEmbeddingSendGate.isConsentValid(
+            cloudEmbeddingConsent,
+            config: routerConfig,
+            vaultPath: vaultPath
+        )
+    }
+
+    @discardableResult
+    func nextEmbeddingAuthorityPublishSeq() -> UInt64 {
+        embeddingAuthorityPublishSeq &+= 1
+        return embeddingAuthorityPublishSeq
+    }
+
+    /// 同步发布当前同意 / 配置；后端、地址、模型、Vault 变更的统一失效入口（generation 随变更抬升）。
+    @discardableResult
+    func publishEmbeddingSendAuthorityNow() -> Bool {
+        let seq = nextEmbeddingAuthorityPublishSeq()
+        return embeddingSendAuthority.publish(
+            seq: seq,
+            consent: cloudEmbeddingConsent,
+            vaultPath: vaultPath,
+            config: routerConfig
+        )
+    }
+
+    func syncEmbeddingSendAuthority() {
+        let seq = nextEmbeddingAuthorityPublishSeq()
+        let consent = cloudEmbeddingConsent
+        let path = vaultPath
+        let config = routerConfig
+        if embeddingAuthorityPublishSuspended {
+            embeddingAuthorityPendingPublishes.append(
+                (seq: seq, consent: consent, vaultPath: path, config: config)
+            )
+            return
+        }
+        // 后台/设置变更走同一发布入口；序号保证旧更新无法覆盖较新状态
+        _ = embeddingSendAuthority.publish(
+            seq: seq,
+            consent: consent,
+            vaultPath: path,
+            config: config
+        )
+    }
+
+    func flushPendingEmbeddingAuthorityPublishes() {
+        let pending = embeddingAuthorityPendingPublishes
+        embeddingAuthorityPendingPublishes = []
+        for item in pending {
+            _ = embeddingSendAuthority.publish(
+                seq: item.seq,
+                consent: item.consent,
+                vaultPath: item.vaultPath,
+                config: item.config
+            )
+        }
+    }
+
+    func publishEmbeddingSendAuthority() async {
+        _ = publishEmbeddingSendAuthorityNow()
+    }
+
+    func persistCloudEmbeddingConsentToDisk() {
+        if let consent = cloudEmbeddingConsent,
+           let data = try? JSONEncoder().encode(consent) {
+            UserDefaults.standard.set(data, forKey: "HarnessNotes.cloudEmbeddingConsent")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "HarnessNotes.cloudEmbeddingConsent")
+        }
+    }
+
+    func persistCloudEmbeddingConsent() {
+        persistCloudEmbeddingConsentToDisk()
+        syncEmbeddingSendAuthority()
+    }
+
+    /// 撤销按钮入口：同步使旧授权代次失效；不依赖后台异步发布。
+    func revokeCloudEmbeddingConsent() {
+        cloudEmbeddingConsent = nil
+        persistCloudEmbeddingConsentToDisk()
+        // 与 CloudEmbeddingConsentControl.revoke 相同：处理函数返回前代次已失效
+        let seq = nextEmbeddingAuthorityPublishSeq()
+        _ = CloudEmbeddingConsentControl.revoke(authority: embeddingSendAuthority, seq: seq)
+        // 可选的后台同步入队不得恢复已撤销状态（序号更旧会被拒绝）
+        syncEmbeddingSendAuthority()
+        showToast("已取消远程向量授权；本机关键词查找与记录不受影响")
+    }
+
+    /// 明确授权当前目的地 + 当前 Vault，并按勾选分轨生效。
+    func authorizeCloudEmbedding(
+        allowQueryEmbed: Bool,
+        allowNewEntryIndexing: Bool,
+        allowHistoryBackfill: Bool
+    ) {
+        let dest = cloudEmbeddingDestination
+        let consent = CloudEmbeddingConsent(
+            destinationFingerprint: dest.fingerprint,
+            vaultPath: vaultPath,
+            allowQueryEmbed: allowQueryEmbed,
+            allowNewEntryIndexing: allowNewEntryIndexing,
+            allowHistoryBackfill: allowHistoryBackfill
+        )
+        cloudEmbeddingConsent = consent
+        persistCloudEmbeddingConsentToDisk()
+        // 同步授予：迟到的旧撤销序号无法覆盖本次授权
+        let seq = nextEmbeddingAuthorityPublishSeq()
+        _ = CloudEmbeddingConsentControl.authorize(
+            authority: embeddingSendAuthority,
+            seq: seq,
+            consent: consent,
+            vaultPath: vaultPath,
+            config: routerConfig
+        )
+        let prompt = CloudEmbeddingSendGate.authorizationPrompt(config: routerConfig, scopes: consent)
+        showToast("已授权 \(prompt.service)")
+        if allowHistoryBackfill {
+            Task { await backfillEmbeddingsSilently(showCompletionToast: true) }
+        } else {
+            Task { await refreshEmbeddingStats() }
+        }
+    }
+
+    /// 第一次挂起前捕获配置快照；Provider、授权绑定与模型键成对返回。
+    /// 跨 await 后快照失效则停止准备。新授权 / 本机免授权不会放行旧远程 Provider。
+    func prepareEmbeddingSend(
+        for kind: CloudEmbeddingSendKind,
+        inner: (any EmbeddingProvider)? = nil,
+        afterPublish: (@Sendable () async -> Void)? = nil
+    ) async -> EmbeddingSendPreparation.Result? {
+        let snapshot = EmbeddingPrepareSnapshot(
+            vaultPath: vaultPath,
+            config: routerConfig,
+            consent: cloudEmbeddingConsent,
+            kind: kind
+        )
+        let seq = nextEmbeddingAuthorityPublishSeq()
+        return await EmbeddingSendPreparation.prepare(
+            snapshot: snapshot,
+            authority: embeddingSendAuthority,
+            publishSeq: seq,
+            inner: inner,
+            afterPublish: afterPublish
+        )
+    }
+
+    /// 准备结果仍匹配当前 Vault 实例时可用。
+    func preparedEmbeddingStillMatchesVault(
+        _ prepared: EmbeddingSendPreparation.Result,
+        ingestion: IngestionActor?
+    ) -> Bool {
+        vaultPath == prepared.vaultPath
+            && self.ingestion === ingestion
+            && embeddingSendAuthority.allows(prepared.binding)
+    }
+
+    /// Provider / modelKey / 绑定成对解析；跨 await 后 Vault / 绑定失效则返回 nil。
+    func resolvedPreparedEmbedding(
+        for kind: CloudEmbeddingSendKind,
+        ingestion: IngestionActor?,
+        inner: (any EmbeddingProvider)? = nil
+    ) async -> EmbeddingSendPreparation.Result? {
+        guard let prepared = await prepareEmbeddingSend(for: kind, inner: inner) else { return nil }
+        guard preparedEmbeddingStillMatchesVault(prepared, ingestion: ingestion) else { return nil }
+        return prepared
+    }
+
+    /// 写入本地向量的同步提交许可（随记 / 导入 / 补建共用最终校验）。
+    func embeddingCommitPermit(for prepared: EmbeddingSendPreparation.Result) -> EmbeddingCommitPermit {
+        EmbeddingCommitPermit(authority: embeddingSendAuthority, binding: prepared.binding)
     }
 }

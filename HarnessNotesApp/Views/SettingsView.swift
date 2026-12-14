@@ -657,11 +657,14 @@ struct SettingsView: View {
                 Picker("向量后端", selection: Binding(
                     get: { appState.routerConfig.embeddingBackend },
                     set: { backend in
+                        // 远程：只切换后端，不自动发送。本机 Apple NL / loopback Ollama 可静默补齐。
                         appState.routerConfig.embeddingBackend = backend
                         appState.persistRouterConfig()
                         Task {
                             await appState.refreshEmbeddingStats()
-                            await appState.backfillEmbeddingsSilently()
+                            if !CloudEmbeddingSendGate.requiresExplicitConsent(config: appState.routerConfig) {
+                                await appState.backfillEmbeddingsSilently()
+                            }
                         }
                     }
                 )) {
@@ -683,7 +686,18 @@ struct SettingsView: View {
                             appState.persistRouterConfig()
                         }
                     ))
-                    Text("推荐先在终端拉取：ollama pull nomic-embed-text 或 ollama pull bge-m3")
+                    TextField("Ollama 服务地址", text: Binding(
+                        get: { appState.routerConfig.ollamaBaseURL },
+                        set: {
+                            appState.routerConfig.ollamaBaseURL = $0
+                            appState.persistRouterConfig()
+                        }
+                    ))
+                    Text(
+                        CloudEmbeddingSendGate.isLoopbackServiceURL(appState.routerConfig.ollamaBaseURL)
+                            ? "本机 Ollama（localhost）无需额外授权。推荐：ollama pull nomic-embed-text"
+                            : "远程 Ollama 会把随记正文发到该地址，须在下方明确授权。"
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 case .openAI:
@@ -702,6 +716,65 @@ struct SettingsView: View {
                             appState.persistRouterConfig()
                         }
                     ))
+                }
+            }
+
+            if CloudEmbeddingSendGate.requiresExplicitConsent(config: appState.routerConfig) {
+                Section("远程向量发送授权") {
+                    let draft = CloudEmbeddingConsent(
+                        destinationFingerprint: appState.cloudEmbeddingDestination.fingerprint,
+                        vaultPath: appState.vaultPath,
+                        allowQueryEmbed: appState.cloudEmbeddingAuthorizeQuery,
+                        allowNewEntryIndexing: appState.cloudEmbeddingAuthorizeNewEntries,
+                        allowHistoryBackfill: appState.cloudEmbeddingAuthorizeHistory
+                    )
+                    let prompt = CloudEmbeddingSendGate.authorizationPrompt(
+                        config: appState.routerConfig,
+                        scopes: draft
+                    )
+                    LabeledContent("目标服务") {
+                        Text(prompt.service)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    Text(prompt.dataSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(prompt.scopeSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if appState.hasValidCloudEmbeddingConsent, let consent = appState.cloudEmbeddingConsent {
+                        let scopes = [
+                            consent.allowQueryEmbed ? "云端查询" : nil,
+                            consent.allowNewEntryIndexing ? "新随记向量化" : nil,
+                            consent.allowHistoryBackfill ? "历史补建" : nil
+                        ].compactMap { $0 }
+                        Text(scopes.isEmpty
+                             ? "已授权当前资料库，但未开启任何发送用途。"
+                             : "已授权：\(scopes.joined(separator: "、"))。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("取消授权", role: .destructive) {
+                            appState.revokeCloudEmbeddingConsent()
+                        }
+                    } else {
+                        Toggle("授权云端语义查询", isOn: $appState.cloudEmbeddingAuthorizeQuery)
+                        Toggle("授权新随记向量化", isOn: $appState.cloudEmbeddingAuthorizeNewEntries)
+                        Toggle("授权历史随记补建", isOn: $appState.cloudEmbeddingAuthorizeHistory)
+                        Button("明确授权并开始") {
+                            appState.authorizeCloudEmbedding(
+                                allowQueryEmbed: appState.cloudEmbeddingAuthorizeQuery,
+                                allowNewEntryIndexing: appState.cloudEmbeddingAuthorizeNewEntries,
+                                allowHistoryBackfill: appState.cloudEmbeddingAuthorizeHistory
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Text("普通 ⌘K 始终只走本机关键词。切换资料库或更换模型/服务地址后需重新确认。")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
 
@@ -726,12 +799,12 @@ struct SettingsView: View {
                     Button("补全语义索引") {
                         Task { await appState.backfillEmbeddingsSilently(showCompletionToast: true) }
                     }
-                    .disabled(appState.isBackfillingEmbeddings)
+                    .disabled(appState.isBackfillingEmbeddings || appState.needsCloudEmbeddingConsent)
 
                     Button("重新建立全部索引") {
                         Task { await appState.rebuildAllEmbeddings() }
                     }
-                    .disabled(appState.isBackfillingEmbeddings)
+                    .disabled(appState.isBackfillingEmbeddings || appState.needsCloudEmbeddingConsent)
                 }
             }
         }

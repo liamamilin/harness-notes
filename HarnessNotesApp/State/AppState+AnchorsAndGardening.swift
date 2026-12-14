@@ -19,13 +19,14 @@ extension AppState {
         }
         guard !draft.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         do {
-            let embedder = routerConfig.makeEmbeddingProvider()
-            let key = routerConfig.activeEmbeddingModelKey
+            let prepared = await resolvedPreparedEmbedding(for: .newEntryIndexing, ingestion: ingestion)
+            guard self.ingestion === ingestion else { return false }
             let entry = try await ingestion.ingest(
                 draft,
                 deduplicateByID: deduplicateByID,
-                embeddingProvider: embedder,
-                embeddingModelKey: key
+                embeddingProvider: prepared?.provider,
+                embeddingModelKey: prepared?.modelKey,
+                commitPermit: prepared.map { embeddingCommitPermit(for: $0) }
             )
             let needsRebuild = await ingestion.indexNeedsRebuild
             guard self.ingestion === ingestion else { return true }
@@ -68,14 +69,15 @@ extension AppState {
             if searchQuery == query { isSearching = false }
         }
         do {
-            let embedder = routerConfig.makeEmbeddingProvider()
+            let prepared = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
+            guard self.ingestion === ingestion, searchQuery == query else { return }
             let hits = try await ingestion.hybridSearch(
                 query: trimmed,
-                embeddingProvider: embedder,
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey,
+                embeddingProvider: prepared?.provider,
+                embeddingModelKey: prepared?.modelKey,
                 limit: 40
             )
-            guard searchQuery == query else { return }
+            guard searchQuery == query, self.ingestion === ingestion else { return }
             searchHits = hits
         } catch {
             guard searchQuery == query else { return }
@@ -144,12 +146,14 @@ extension AppState {
             return AgentToolExecutionResult(toolName: toolName, ok: false, summary: "无法读取目标笔记", output: "")
         }
         let route = routerConfig.reasoningRoute
+        let prepared = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
         do {
             let proposal = try await viewCompiler.proposeAnchorInlineEdit(
                 anchor: anchor, currentMarkdown: markdown, instruction: instruction,
                 provider: routerConfig.makeLLMProvider(for: route), model: route.model,
-                embeddingProvider: routerConfig.makeEmbeddingProvider(),
-                embeddingModelKey: routerConfig.activeEmbeddingModelKey, requiresStructuredEdit: true
+                embeddingProvider: prepared?.provider,
+                embeddingModelKey: prepared?.modelKey,
+                requiresStructuredEdit: true
             )
             let latestProposals = try await anchorStore.listProposals()
             guard self.anchorStore === anchorStore else { throw CancellationError() }
@@ -603,8 +607,9 @@ extension AppState {
         guard let gardeningActor, gardeningJob == nil else { return false }
         let route = routerConfig.reasoningRoute
         let provider = routerConfig.makeLLMProvider(for: route)
-        let embedder = routerConfig.makeEmbeddingProvider()
-        let embeddingKey = routerConfig.activeEmbeddingModelKey
+        let prepared = await resolvedPreparedEmbedding(for: .queryEmbed, ingestion: ingestion)
+        let embedder = prepared?.provider
+        let embeddingKey = prepared?.modelKey
         let onStage: @Sendable (GardeningStage) async -> Void = { [weak self] stage in
             await MainActor.run {
                 guard let self, self.gardeningActor === gardeningActor else { return }

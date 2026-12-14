@@ -78,6 +78,7 @@ public actor AnchorStore {
         title: String,
         markdown: String,
         isLocked: Bool = true,
+        id: UUID? = nil,
         sourceRawEntryID: UUID? = nil,
         referenceRawEntryIDs: [UUID]? = nil
     ) throws -> AnchorDocument {
@@ -94,6 +95,7 @@ public actor AnchorStore {
         try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
 
         let doc = AnchorDocument(
+            id: id ?? UUID(),
             title: title,
             filePath: fileURL.path,
             isLocked: isLocked,
@@ -592,17 +594,29 @@ public actor AnchorStore {
     ) throws -> AnchorDocument {
         let url = approvalJournalURL(for: decision.id)
         let journal = ApprovalJournal(before: Self.digest(before), after: Self.digest(after), decision: decision)
-        if let interrupted = try readApprovalJournal(at: url), interrupted.before != journal.before {
+        let previousJournal = try readApprovalJournal(at: url)
+        if let previousJournal, previousJournal.before != journal.before {
             throw AnchorStoreError.interruptedApproval
         }
         try FileManager.default.createDirectory(at: layout.anchorsHistoryDirectoryURL, withIntermediateDirectories: true)
-        try encoder.encode(journal).write(to: url, options: .atomic)
         if journal.before != journal.after {
             try recordSnapshot(anchorID: anchorID, content: before, reason: snapshotReason)
         }
-        let updated = try saveUserEditLocked(
-            anchorID: anchorID, newContent: after, recordSnapshot: false, expectedContent: before
-        )
+        try encoder.encode(journal).write(to: url, options: .atomic)
+        let updated: AnchorDocument
+        do {
+            updated = try saveUserEditLocked(
+                anchorID: anchorID, newContent: after, recordSnapshot: false, expectedContent: before
+            )
+        } catch let error as MarkdownWriteConflict {
+            // The version check failed before the document write.
+            if let previousJournal {
+                try? encoder.encode(previousJournal).write(to: url, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+            throw error
+        }
         // The journal records the decision until it can be folded into the proposal list.
         if (try? saveProposals(proposals)) != nil {
             try? FileManager.default.removeItem(at: url)

@@ -64,6 +64,14 @@ public enum EmbeddingBackend: String, Codable, CaseIterable, Identifiable, Senda
         case .gemini: return "Gemini Embedding"
         }
     }
+
+    /// 粗判是否可能把内容发往本机以外（Ollama 还需结合服务地址判断）。
+    public var maySendContentOffDevice: Bool {
+        switch self {
+        case .appleOnDevice: return false
+        case .ollama, .openAI, .gemini: return true
+        }
+    }
 }
 
 public struct ModelRouteTarget: Codable, Equatable, Sendable {

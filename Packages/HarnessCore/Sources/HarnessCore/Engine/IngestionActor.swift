@@ -14,19 +14,24 @@ public actor IngestionActor {
         self.database = database
     }
 
-    /// 0 延迟落盘原始流 + FTS5 索引；若传入 EmbeddingProvider，则在后台异步写入本地向量，绝不阻塞写入
+    /// 0 延迟落盘原始流 + FTS5 索引；若传入 EmbeddingProvider，则在后台异步写入本地向量，绝不阻塞写入。
+    /// `commitPermit` 提前跳过失效任务；最终校验在 `DatabaseManager.upsertVector` 写事务内完成。
     @discardableResult
     public func ingest(
         content: String,
         source: EntrySource = .quickCapture,
         extraMetadata: [String: String] = [:],
         embeddingProvider: (any EmbeddingProvider)? = nil,
-        embeddingModelKey: String? = nil
+        embeddingModelKey: String? = nil,
+        commitPermit: EmbeddingCommitPermit? = nil,
+        waitForEmbedding: Bool = false
     ) async throws -> RawEntry {
         try await ingest(
             RawEntry(content: content, source: source, metadata: extraMetadata),
             embeddingProvider: embeddingProvider,
-            embeddingModelKey: embeddingModelKey
+            embeddingModelKey: embeddingModelKey,
+            commitPermit: commitPermit,
+            waitForEmbedding: waitForEmbedding
         )
     }
 
@@ -35,7 +40,9 @@ public actor IngestionActor {
         _ draft: RawEntry,
         deduplicateByID: Bool = false,
         embeddingProvider: (any EmbeddingProvider)? = nil,
-        embeddingModelKey: String? = nil
+        embeddingModelKey: String? = nil,
+        commitPermit: EmbeddingCommitPermit? = nil,
+        waitForEmbedding: Bool = false
     ) async throws -> RawEntry {
         let cleaned = draft.content.trimmingCharacters(in: .whitespacesAndNewlines)
         var metadata = draft.metadata
@@ -71,11 +78,23 @@ public actor IngestionActor {
 
         if let embeddingProvider {
             let modelKey = embeddingModelKey ?? embeddingProvider.modelName
+            let permit = commitPermit
             let db = database
-            Task.detached(priority: .utility) {
-                if let vec = try? await embeddingProvider.embed(text: entry.content), !vec.isEmpty {
-                    try? await db.upsertVector(entryID: entry.id, model: modelKey, vector: vec)
+            let work = Task.detached(priority: .utility) {
+                guard let vec = try? await embeddingProvider.embed(text: entry.content), !vec.isEmpty else {
+                    return
                 }
+                // 提前跳过已失效任务；最终校验在 DatabaseManager 写事务内完成
+                if let permit, !permit.isAllowed() { return }
+                _ = try? await db.upsertVector(
+                    entryID: entry.id,
+                    model: modelKey,
+                    vector: vec,
+                    commitPermit: permit
+                )
+            }
+            if waitForEmbedding {
+                await work.value
             }
         }
 
@@ -107,11 +126,15 @@ public actor IngestionActor {
         }
     }
 
-    /// 后台补全尚未向量化的原始记录（换 Embedding 模型时自动增量/全量补齐）
+    /// 后台补全尚未向量化的原始记录（换 Embedding 模型时自动增量/全量补齐）。
+    /// `shouldSendNext` 在每条发送前复核；返回 false 时立即停止，不再发送下一条。
+    /// 仅在数据库确认实际写入后增加完成计数；最终绑定校验在 `upsertVector` 写事务内。
     @discardableResult
     public func backfillMissingEmbeddings(
         provider: any EmbeddingProvider,
         modelKey: String? = nil,
+        shouldSendNext: (@Sendable () async -> Bool)? = nil,
+        commitPermit: EmbeddingCommitPermit? = nil,
         onProgress: (@Sendable (Int, Int) async -> Void)? = nil
     ) async throws -> Int {
         let resolvedKey = modelKey ?? provider.modelName
@@ -120,9 +143,22 @@ public actor IngestionActor {
         var done = 0
         for entry in missing {
             if Task.isCancelled { break }
-            if let vector = try? await provider.embed(text: entry.content), !vector.isEmpty {
-                try await database.upsertVector(entryID: entry.id, model: resolvedKey, vector: vector)
-                done += 1
+            if let shouldSendNext, !(await shouldSendNext()) { break }
+            do {
+                let vector = try await provider.embed(text: entry.content)
+                guard !vector.isEmpty else { continue }
+                if let shouldSendNext, !(await shouldSendNext()) { break }
+                let wrote = try await database.upsertVector(
+                    entryID: entry.id,
+                    model: resolvedKey,
+                    vector: vector,
+                    commitPermit: commitPermit
+                )
+                if wrote { done += 1 }
+            } catch {
+                // 授权失效或网络错误：停止后续发送，避免在撤销后继续出站
+                if let shouldSendNext, !(await shouldSendNext()) { break }
+                continue
             }
             if let onProgress {
                 await onProgress(done, total)
@@ -133,6 +169,10 @@ public actor IngestionActor {
 
     public func embeddedCount(forModelKey key: String) async throws -> Int {
         try await database.countEmbeddedEntries(forModel: key)
+    }
+
+    public func embeddingMetaCount(forModelKey key: String) async throws -> Int {
+        try await database.countEmbeddingMetaEntries(forModel: key)
     }
 
     public func clearAllVectors() async throws {
